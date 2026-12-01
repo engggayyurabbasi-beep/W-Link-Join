@@ -39,7 +39,7 @@ android {
     defaultConfig {
         applicationId = "com.kirzgroup.wlinkjoin"
         minSdk = flutter.minSdkVersion
-        targetSdk = 34
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
