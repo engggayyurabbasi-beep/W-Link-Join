@@ -34,7 +34,7 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" "ndk;30.0.14206865"
+          "$SDKMANAGER" "ndk;30.0.16248370"
 
       - name: Install dependencies
         run: flutter pub get
