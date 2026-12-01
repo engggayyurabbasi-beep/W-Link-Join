@@ -3,12 +3,493 @@ import {initializeApp} from "firebase-admin/app";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
 import {setGlobalOptions} from "firebase-functions";
 import {onCall, HttpsError} from "firebase-functions/v2/https";
+import {defineSecret} from "firebase-functions/params";
+import {google} from "googleapis";
+
+const googlePlayServiceAccount = defineSecret("GOOGLE_PLAY_SERVICE_ACCOUNT");
+
+
+const ANDROID_PACKAGE_NAME = "com.kirzgroup.wlinkjoin";
+
+const subscriptionProducts = {
+  adfree_monthly: {
+    basePlanId: "monthly",
+    planId: "ad_free",
+  },
+  adfree_quarterly: {
+    basePlanId: "quarterly",
+    planId: "ad_free",
+  },
+  adfree_halfyearly: {
+    basePlanId: "halfyearly",
+    planId: "ad_free",
+  },
+  adfree_yearly: {
+    basePlanId: "yearly",
+    planId: "ad_free",
+  },
+  unlimited_yearly: {
+    basePlanId: "yearly",
+    planId: "unlimited_premium",
+  },
+} as const;
+
+/**
+ * Verifies a subscription directly with Google Play.
+ */
+export const verifyGooglePlaySubscription = onCall(
+  {
+    region: "asia-south2",
+    secrets: [googlePlayServiceAccount],
+  },
+  async (request) => {
+    const uid = requireAuth(request);
+    const productId = request.data?.productId;
+    const purchaseToken = request.data?.purchaseToken;
+
+    if (
+      typeof productId !== "string" ||
+      typeof purchaseToken !== "string" ||
+      purchaseToken.length < 10 ||
+      purchaseToken.length > 4096
+    ) {
+      throw new HttpsError(
+        "invalid-argument",
+        "A valid product ID and purchase token are required.",
+      );
+    }
+
+    if (
+      !Object.prototype.hasOwnProperty.call(
+        subscriptionProducts,
+        productId,
+      )
+    ) {
+      throw new HttpsError(
+        "invalid-argument",
+        "This subscription product is not supported.",
+      );
+    }
+
+    const config =
+      subscriptionProducts[
+        productId as keyof typeof subscriptionProducts
+      ];
+
+    const publisher = await getAndroidPublisher();
+
+    let purchase;
+    try {
+      const response = await publisher.purchases.subscriptionsv2.get({
+        packageName: ANDROID_PACKAGE_NAME,
+        token: purchaseToken,
+      });
+      purchase = response.data;
+    } catch {
+      throw new HttpsError(
+        "failed-precondition",
+        "Google Play could not verify this subscription.",
+      );
+    }
+
+    const lineItem = purchase.lineItems?.find(
+      (item) => item.productId === productId,
+    );
+
+    if (
+      !lineItem ||
+      lineItem.offerDetails?.basePlanId !== config.basePlanId
+    ) {
+      throw new HttpsError(
+        "failed-precondition",
+        "The purchased subscription does not match this plan.",
+      );
+    }
+
+    const allowedStates = [
+      "SUBSCRIPTION_STATE_ACTIVE",
+      "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
+      "SUBSCRIPTION_STATE_CANCELED",
+    ];
+
+    const expiryTime = lineItem.expiryTime;
+    const expiryMillis = expiryTime ? Date.parse(expiryTime) : 0;
+
+    if (
+      !purchase.subscriptionState ||
+      !allowedStates.includes(purchase.subscriptionState) ||
+      !Number.isFinite(expiryMillis) ||
+      expiryMillis <= Date.now()
+    ) {
+      throw new HttpsError(
+        "failed-precondition",
+        "This subscription is not currently active.",
+      );
+    }
+
+    const tokenHash = createHash("sha256")
+      .update(purchaseToken)
+      .digest("hex");
+
+    const linkedTokenHash = purchase.linkedPurchaseToken ?
+      createHash("sha256")
+        .update(purchase.linkedPurchaseToken)
+        .digest("hex") : null;
+
+    const tokenRef = db.collection("googlePlayPurchaseTokens")
+      .doc(tokenHash);
+    const linkedTokenRef = linkedTokenHash ?
+      db.collection("googlePlayPurchaseTokens")
+        .doc(linkedTokenHash) : null;
+    const membershipRef = db.collection("memberships").doc(uid);
+
+    // Acknowledge the verified purchase before granting entitlement.
+    if (
+      purchase.acknowledgementState ===
+      "ACKNOWLEDGEMENT_STATE_PENDING"
+    ) {
+      try {
+        await publisher.purchases.subscriptions.acknowledge({
+          packageName: ANDROID_PACKAGE_NAME,
+          token: purchaseToken,
+        });
+      } catch {
+        throw new HttpsError(
+          "unavailable",
+          "Google Play acknowledgement is pending. Please retry verification.",
+        );
+      }
+    }
+
+    await db.runTransaction(async (transaction) => {
+      const tokenSnapshot = await transaction.get(tokenRef);
+      const linkedSnapshot = linkedTokenRef ?
+        await transaction.get(linkedTokenRef) : null;
+      const membershipSnapshot = await transaction.get(membershipRef);
+
+      if (
+        tokenSnapshot.exists &&
+        tokenSnapshot.data()?.uid !== uid
+      ) {
+        throw new HttpsError(
+          "already-exists",
+          "This purchase is already linked to another account.",
+        );
+      }
+
+      if (
+        linkedSnapshot?.exists &&
+        linkedSnapshot.data()?.uid !== uid
+      ) {
+        throw new HttpsError(
+          "already-exists",
+          "The previous subscription belongs to another account.",
+        );
+      }
+
+      const membership = membershipSnapshot.data();
+      const currentTokenHash = membership?.subscriptionTokenHash ??
+        membership?.purchaseTokenHash ?? null;
+      const currentExpiry = membership?.subscriptionExpiresAt ??
+        membership?.expiresAt;
+      const currentExpiryMillis = currentExpiry instanceof Date ?
+        currentExpiry.getTime() :
+        typeof currentExpiry?.toDate === "function" ?
+          currentExpiry.toDate().getTime() : 0;
+
+      const sameSubscription = currentTokenHash === tokenHash;
+      const replacesCurrentSubscription =
+        linkedTokenHash !== null &&
+        linkedTokenHash === currentTokenHash;
+      const previousSubscriptionExpired =
+        !Number.isFinite(currentExpiryMillis) ||
+        currentExpiryMillis <= Date.now();
+
+      if (
+        currentTokenHash &&
+        !sameSubscription &&
+        !replacesCurrentSubscription &&
+        !previousSubscriptionExpired
+      ) {
+        throw new HttpsError(
+          "failed-precondition",
+          "Another active subscription is already linked to this account.",
+        );
+      }
+
+      transaction.set(tokenRef, {
+        uid,
+        productId,
+        linkedTokenHash,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+
+      // Merge preserves lifetimeAdFree and lifetime purchase details.
+      transaction.set(membershipRef, {
+        uid,
+        planId: config.planId,
+        productId,
+        basePlanId: config.basePlanId,
+        purchaseType: "subscription",
+        status: "active",
+        autoRenewEnabled:
+          lineItem.autoRenewingPlan?.autoRenewEnabled ?? false,
+        expiresAt: new Date(expiryMillis),
+        purchaseTokenHash: tokenHash,
+        subscriptionPlanId: config.planId,
+        subscriptionProductId: productId,
+        subscriptionBasePlanId: config.basePlanId,
+        subscriptionStatus: "active",
+        subscriptionAutoRenewEnabled:
+          lineItem.autoRenewingPlan?.autoRenewEnabled ?? false,
+        subscriptionExpiresAt: new Date(expiryMillis),
+        subscriptionTokenHash: tokenHash,
+        updatedAt: FieldValue.serverTimestamp(),
+        verifiedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+    });
+
+    return {
+      success: true,
+      planId: config.planId,
+      productId,
+      expiresAt: expiryTime,
+      autoRenewEnabled:
+        lineItem.autoRenewingPlan?.autoRenewEnabled ?? false,
+    };
+  },
+);
+
+/**
+ * Verifies a lifetime purchase directly with Google Play.
+ */
+export const verifyGooglePlayLifetimePurchase = onCall(
+  {
+    region: "asia-south2",
+    secrets: [googlePlayServiceAccount],
+  },
+  async (request) => {
+    const uid = requireAuth(request);
+    const productId = request.data?.productId;
+    const purchaseToken = request.data?.purchaseToken;
+
+    if (
+      productId !== "adfree_lifetime" ||
+      typeof purchaseToken !== "string" ||
+      purchaseToken.length < 10 ||
+      purchaseToken.length > 4096
+    ) {
+      throw new HttpsError(
+        "invalid-argument",
+        "A valid lifetime product ID and purchase token are required.",
+      );
+    }
+
+    const publisher = await getAndroidPublisher();
+
+    let purchase;
+    try {
+      const response = await publisher.purchases.products.get({
+        packageName: ANDROID_PACKAGE_NAME,
+        productId: "adfree_lifetime",
+        token: purchaseToken,
+      });
+      purchase = response.data;
+    } catch {
+      throw new HttpsError(
+        "failed-precondition",
+        "Google Play could not verify this lifetime purchase.",
+      );
+    }
+
+    if (
+      purchase.productId !== "adfree_lifetime" ||
+      purchase.purchaseState !== 0
+    ) {
+      throw new HttpsError(
+        "failed-precondition",
+        "This lifetime purchase is not completed or valid.",
+      );
+    }
+
+    const tokenHash = createHash("sha256")
+      .update(purchaseToken)
+      .digest("hex");
+
+    const tokenRef = db.collection("googlePlayPurchaseTokens")
+      .doc(tokenHash);
+    const membershipRef = db.collection("memberships").doc(uid);
+
+    // Acknowledge the verified one-time purchase before granting entitlement.
+    if (purchase.acknowledgementState === 0) {
+      try {
+        await publisher.purchases.products.acknowledge({
+          packageName: ANDROID_PACKAGE_NAME,
+          productId: "adfree_lifetime",
+          token: purchaseToken,
+        });
+      } catch {
+        throw new HttpsError(
+          "unavailable",
+          "Google Play acknowledgement is pending. Please retry verification.",
+        );
+      }
+    }
+
+    await db.runTransaction(async (transaction) => {
+      const tokenSnapshot = await transaction.get(tokenRef);
+
+      if (
+        tokenSnapshot.exists &&
+        tokenSnapshot.data()?.uid !== uid
+      ) {
+        throw new HttpsError(
+          "already-exists",
+          "This purchase is already linked to another account.",
+        );
+      }
+
+      const membershipSnapshot = await transaction.get(membershipRef);
+      const membership = membershipSnapshot.data();
+
+      if (
+        membership?.lifetimeAdFree === true &&
+        membership?.lifetimePurchaseTokenHash &&
+        membership.lifetimePurchaseTokenHash !== tokenHash
+      ) {
+        throw new HttpsError(
+          "already-exists",
+          "A different lifetime purchase is already linked to this account.",
+        );
+      }
+
+      transaction.set(tokenRef, {
+        uid,
+        productId: "adfree_lifetime",
+        purchaseType: "one_time",
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+
+      // Merge preserves the user's existing subscription entitlement.
+      transaction.set(membershipRef, {
+        uid,
+        lifetimeAdFree: true,
+        lifetimePurchaseType: "one_time",
+        lifetimeProductId: "adfree_lifetime",
+        lifetimePurchaseTokenHash: tokenHash,
+        lifetimeOrderId: purchase.orderId ?? null,
+        lifetimeVerifiedAt: FieldValue.serverTimestamp(),
+
+        // Legacy fields retained until quota logic is updated.
+        lifetime: true,
+        updatedAt: FieldValue.serverTimestamp(),
+        verifiedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+    });
+
+    return {
+      success: true,
+      planId: "ad_free",
+      productId: "adfree_lifetime",
+      lifetime: true,
+    };
+  },
+);
 
 initializeApp();
 
 setGlobalOptions({maxInstances: 10});
 
 const db = getFirestore();
+
+/**
+ * Returns the authenticated user's effective membership.
+ */
+export const getMembershipStatus = onCall(
+  {region: "asia-south2"},
+  async (request) => {
+    const uid = requireAuth(request);
+    const snapshot = await db.collection("memberships").doc(uid).get();
+    const membership = snapshot.data();
+
+    const expiry = membership?.subscriptionExpiresAt ??
+      membership?.expiresAt;
+    const expiryMillis = expiry instanceof Date ?
+      expiry.getTime() :
+      typeof expiry?.toDate === "function" ?
+        expiry.toDate().getTime() : 0;
+
+    const subscriptionActive =
+      (membership?.subscriptionStatus ?? membership?.status) === "active" &&
+      Number.isFinite(expiryMillis) &&
+      expiryMillis > Date.now();
+
+    const subscriptionPlan =
+      membership?.subscriptionPlanId ?? membership?.planId;
+
+    const lifetimeAdFree =
+      membership?.lifetimeAdFree === true ||
+      membership?.lifetime === true;
+
+    let planId = "free";
+    let monthlyLimit = 2;
+
+    if (subscriptionActive && subscriptionPlan === "unlimited_premium") {
+      planId = "unlimited_premium";
+      monthlyLimit = -1;
+    } else if (
+      subscriptionActive && subscriptionPlan === "ad_free"
+    ) {
+      planId = "ad_free";
+      monthlyLimit = 10;
+    } else if (lifetimeAdFree) {
+      planId = "ad_free";
+      monthlyLimit = 10;
+    }
+
+    return {
+      success: true,
+      planId,
+      isAdFree: planId !== "free",
+      monthlyLimit,
+      subscriptionActive,
+      lifetimeAdFree,
+      subscriptionExpiresAt: expiryMillis || null,
+    };
+  },
+);
+
+
+/**
+ * Creates an authenticated Google Play Developer API client.
+ * @return {Promise} Authenticated Android Publisher API client.
+ */
+async function getAndroidPublisher() {
+  let credentials: {
+    client_email: string;
+    private_key: string;
+  };
+
+  try {
+    credentials = JSON.parse(googlePlayServiceAccount.value());
+  } catch {
+    throw new HttpsError(
+      "internal",
+      "Google Play service account configuration is invalid.",
+    );
+  }
+
+  const auth = new google.auth.GoogleAuth({
+    credentials,
+    scopes: ["https://www.googleapis.com/auth/androidpublisher"],
+  });
+
+  return google.androidpublisher({
+    version: "v3",
+    auth,
+  });
+}
+
 
 const issueOptions: Record<string, string[]> = {
   "Account & Profile": [
@@ -447,16 +928,19 @@ export const submitGroup = onCall(
     const group = validateGroup(getGroupInput(request.data?.group), uid);
     const groupRef = db.collection("groups").doc(group.id);
     const quotaRef = db.collection("userQuotas").doc(uid);
+    const membershipRef = db.collection("memberships").doc(uid);
     const linkRef = db.collection("groupLinks").doc(
       linkDocumentId(group.currentLink),
     );
     const monthKey = indiaMonthKey();
 
     await db.runTransaction(async (transaction) => {
-      const [groupSnapshot, quotaSnapshot] = await Promise.all([
-        transaction.get(groupRef),
-        transaction.get(quotaRef),
-      ]);
+      const [groupSnapshot, quotaSnapshot, membershipSnapshot] =
+        await Promise.all([
+          transaction.get(groupRef),
+          transaction.get(quotaRef),
+          transaction.get(membershipRef),
+        ]);
 
       if (groupSnapshot.exists) {
         throw new HttpsError(
@@ -465,14 +949,46 @@ export const submitGroup = onCall(
         );
       }
 
+      const membership = membershipSnapshot.data();
+      const expiry = membership?.expiresAt;
+      const expiryMillis = expiry instanceof Date ?
+        expiry.getTime() :
+        typeof expiry?.toDate === "function" ?
+          expiry.toDate().getTime() : 0;
+
+      const membershipActive =
+        membership?.status === "active" &&
+        (
+          membership?.lifetime === true ||
+          (
+            Number.isFinite(expiryMillis) &&
+            expiryMillis > Date.now()
+          )
+        );
+
+      const planId = membershipActive ?
+        membership?.planId : "free";
+
+      let monthlyLimit = 2;
+
+      if (planId === "ad_free") {
+        monthlyLimit = 10;
+      } else if (planId === "unlimited_premium") {
+        monthlyLimit = Number.POSITIVE_INFINITY;
+      }
+
       const quotaData = quotaSnapshot.data();
       const used = quotaData?.monthKey === monthKey ?
         Number(quotaData?.submissionCount ?? 0) : 0;
 
-      if (used >= 2) {
+      if (used >= monthlyLimit) {
+        const message = planId === "ad_free" ?
+          "Ad-Free Plan limit reached. You can submit 10 groups per month." :
+          "Free Plan limit reached. You can submit 2 groups per month.";
+
         throw new HttpsError(
           "resource-exhausted",
-          "Free Plan limit reached. You can submit 2 groups per month.",
+          message,
         );
       }
 

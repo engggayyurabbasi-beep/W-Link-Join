@@ -1,11 +1,16 @@
 import 'dart:io';
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show kDebugMode;
 
 import 'package:firebase_core/firebase_core.dart';
+import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 
 import 'firebase_options.dart';
 import 'services/firebase_auth_service.dart';
 import 'services/firebase_storage_service.dart';
+import 'services/membership_service.dart';
 
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
@@ -45,8 +50,50 @@ class _WordLimitFormatter extends TextInputFormatter {
 }
 
 class WLinkInterstitialController {
-  // Ads are disabled in this test build.
-  static Future<void> showIfReady() async {}
+  static DateTime? _lastShownAt;
+
+  static Future<void> showIfReady({required bool adsEnabled}) async {
+    if (!adsEnabled) return;
+
+    final now = DateTime.now();
+    final last = _lastShownAt;
+
+    if (last != null && now.difference(last) < const Duration(minutes: 3)) {
+      return;
+    }
+
+    final completer = Completer<void>();
+
+    await InterstitialAd.load(
+      adUnitId: kDebugMode
+          ? 'ca-app-pub-3940256099942544/1033173712'
+          : 'ca-app-pub-3580956288241135/1711412075',
+      request: const AdRequest(),
+      adLoadCallback: InterstitialAdLoadCallback(
+        onAdLoaded: (ad) {
+          ad.fullScreenContentCallback = FullScreenContentCallback(
+            onAdDismissedFullScreenContent: (ad) {
+              ad.dispose();
+              _lastShownAt = DateTime.now();
+              if (!completer.isCompleted) completer.complete();
+            },
+            onAdFailedToShowFullScreenContent: (ad, error) {
+              ad.dispose();
+              if (!completer.isCompleted) completer.complete();
+            },
+          );
+
+          ad.show();
+        },
+        onAdFailedToLoad: (error) {
+          debugPrint('W-Link interstitial failed to load: $error');
+          if (!completer.isCompleted) completer.complete();
+        },
+      ),
+    );
+
+    await completer.future;
+  }
 }
 
 /// W-Link Join
@@ -60,6 +107,7 @@ AppLanguage _initialLanguage = AppLanguage.english;
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  await MobileAds.instance.initialize();
 
   try {
     final guestUser = await FirebaseAuthService.ensureGuestSignIn();
@@ -103,6 +151,10 @@ final firestoreGroupRepositoryProvider = Provider<FirestoreGroupRepository>(
 
 final groupsProvider = StreamProvider<List<GroupModel>>(
   (ref) => ref.watch(firestoreGroupRepositoryProvider).watchApprovedGroups(),
+);
+
+final membershipStatusProvider = FutureProvider<MembershipStatus>(
+  (ref) => MembershipService.getStatus(),
 );
 
 final savedGroupIdsProvider = FutureProvider<List<String>>(
@@ -367,7 +419,16 @@ class AppShell extends ConsumerWidget {
           const routes = ['/', '/explore', '/submit', '/saved', '/profile'];
 
           if (location == '/' && index == 1) {
-            await WLinkInterstitialController.showIfReady();
+            try {
+              final membership = await ref.read(
+                membershipStatusProvider.future,
+              );
+              await WLinkInterstitialController.showIfReady(
+                adsEnabled: membership.adsEnabled,
+              );
+            } catch (error) {
+              debugPrint('Membership check before interstitial failed: $error');
+            }
             if (!context.mounted) return;
           }
 
@@ -578,13 +639,88 @@ class FeatureTile extends StatelessWidget {
   }
 }
 
-class WLinkBannerAd extends StatelessWidget {
+class WLinkBannerAd extends ConsumerWidget {
   const WLinkBannerAd({super.key});
 
   @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final membership = ref.watch(membershipStatusProvider);
+
+    return membership.when(
+      data: (status) {
+        if (!status.adsEnabled) return const SizedBox.shrink();
+        return const _LoadedWLinkBannerAd();
+      },
+      loading: () => const SizedBox.shrink(),
+      error: (_, _) => const SizedBox.shrink(),
+    );
+  }
+}
+
+class _LoadedWLinkBannerAd extends StatefulWidget {
+  const _LoadedWLinkBannerAd();
+
+  @override
+  State<_LoadedWLinkBannerAd> createState() => _LoadedWLinkBannerAdState();
+}
+
+class _LoadedWLinkBannerAdState extends State<_LoadedWLinkBannerAd> {
+  BannerAd? _bannerAd;
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+
+    final adUnitId = kDebugMode
+        ? 'ca-app-pub-3940256099942544/6300978111'
+        : 'ca-app-pub-3580956288241135/4912290484';
+
+    final ad = BannerAd(
+      adUnitId: adUnitId,
+      size: AdSize.banner,
+      request: const AdRequest(),
+      listener: BannerAdListener(
+        onAdLoaded: (ad) {
+          if (!mounted) {
+            ad.dispose();
+            return;
+          }
+          setState(() => _loaded = true);
+        },
+        onAdFailedToLoad: (ad, error) {
+          ad.dispose();
+          if (mounted) {
+            setState(() {
+              _bannerAd = null;
+              _loaded = false;
+            });
+          }
+          debugPrint('W-Link banner failed to load: $error');
+        },
+      ),
+    );
+
+    _bannerAd = ad;
+    ad.load();
+  }
+
+  @override
+  void dispose() {
+    _bannerAd?.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    // Reserved banner area. Ads will be restored in a future update.
-    return const SizedBox(height: 50);
+    final ad = _bannerAd;
+    if (ad == null || !_loaded) return const SizedBox.shrink();
+
+    return SizedBox(
+      width: ad.size.width.toDouble(),
+      height: ad.size.height.toDouble(),
+      child: AdWidget(ad: ad),
+    );
   }
 }
 
@@ -888,13 +1024,86 @@ class HomeScreen extends ConsumerWidget {
 // EXPLORE AND SEARCH
 // -----------------------------------------------------------------------------
 
-class WLinkNativeAd extends StatelessWidget {
+class WLinkNativeAd extends ConsumerWidget {
   const WLinkNativeAd({super.key});
 
   @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final membership = ref.watch(membershipStatusProvider);
+
+    return membership.when(
+      data: (status) {
+        if (!status.adsEnabled) return const SizedBox.shrink();
+        return const _LoadedWLinkNativeAd();
+      },
+      loading: () => const SizedBox.shrink(),
+      error: (_, _) => const SizedBox.shrink(),
+    );
+  }
+}
+
+class _LoadedWLinkNativeAd extends StatefulWidget {
+  const _LoadedWLinkNativeAd();
+
+  @override
+  State<_LoadedWLinkNativeAd> createState() => _LoadedWLinkNativeAdState();
+}
+
+class _LoadedWLinkNativeAdState extends State<_LoadedWLinkNativeAd> {
+  NativeAd? _nativeAd;
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+
+    final ad = NativeAd(
+      adUnitId: kDebugMode
+          ? 'ca-app-pub-3940256099942544/2247696110'
+          : 'ca-app-pub-3580956288241135/4253814935',
+      factoryId: 'wLinkNativeAd',
+      request: const AdRequest(),
+      listener: NativeAdListener(
+        onAdLoaded: (ad) {
+          if (!mounted) {
+            ad.dispose();
+            return;
+          }
+          setState(() => _loaded = true);
+        },
+        onAdFailedToLoad: (ad, error) {
+          ad.dispose();
+          if (mounted) {
+            setState(() {
+              _nativeAd = null;
+              _loaded = false;
+            });
+          }
+          debugPrint('W-Link native ad failed to load: $error');
+        },
+      ),
+    );
+
+    _nativeAd = ad;
+    ad.load();
+  }
+
+  @override
+  void dispose() {
+    _nativeAd?.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    // Native ads are disabled for this test build.
-    return const SizedBox.shrink();
+    final ad = _nativeAd;
+    if (ad == null || !_loaded) return const SizedBox.shrink();
+
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 10),
+      constraints: const BoxConstraints(minHeight: 100),
+      child: AdWidget(ad: ad),
+    );
   }
 }
 
@@ -2207,7 +2416,9 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
         child: Row(
           children: [
             Icon(
-              selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+              selected
+                  ? Icons.radio_button_checked
+                  : Icons.radio_button_unchecked,
               size: 20,
               color: selected ? AppTheme.green : null,
             ),
@@ -2229,8 +2440,8 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
         color: selected
             ? AppTheme.green
             : premium
-                ? AppTheme.green.withValues(alpha: 0.45)
-                : Theme.of(context).dividerColor.withValues(alpha: 0.45),
+            ? AppTheme.green.withValues(alpha: 0.45)
+            : Theme.of(context).dividerColor.withValues(alpha: 0.45),
         width: selected ? 2 : 1,
       ),
     );
@@ -2285,7 +2496,11 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
                 children: [
                   Row(
                     children: [
-                      const Icon(Icons.check_circle, color: AppTheme.green, size: 27),
+                      const Icon(
+                        Icons.check_circle,
+                        color: AppTheme.green,
+                        size: 27,
+                      ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
@@ -2415,8 +2630,8 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
                 freeSelected
                     ? 'Continue with Free'
                     : adFreeSelected
-                        ? 'Continue to Payment'
-                        : 'Subscribe Now',
+                    ? 'Continue to Payment'
+                    : 'Subscribe Now',
               ),
               style: FilledButton.styleFrom(
                 backgroundColor: AppTheme.green,
@@ -3089,7 +3304,18 @@ class GroupDetailsScreen extends ConsumerWidget {
               canPop: false,
               onPopInvokedWithResult: (didPop, result) async {
                 if (didPop) return;
-                await WLinkInterstitialController.showIfReady();
+                try {
+                  final membership = await ref.read(
+                    membershipStatusProvider.future,
+                  );
+                  await WLinkInterstitialController.showIfReady(
+                    adsEnabled: membership.adsEnabled,
+                  );
+                } catch (error) {
+                  debugPrint(
+                    'Membership check before interstitial failed: $error',
+                  );
+                }
                 if (context.mounted) context.go('/explore');
               },
               child: Scaffold(
