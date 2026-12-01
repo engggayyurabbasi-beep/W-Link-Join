@@ -1802,15 +1802,8 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
       context.go('/explore');
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            ref.read(languageProvider) == AppLanguage.hindi
-                ? 'Group सेव नहीं हो सका। दोबारा कोशिश करें।'
-                : 'Could not save the group. Please try again.',
-          ),
-        ),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error.toString())));
     } finally {
       if (mounted) setState(() => _isSaving = false);
     }
