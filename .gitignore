@@ -101,3 +101,9 @@ skills-lock.json
 # Firebase Functions generated files
 functions/lib/
 functions/firestore-debug.log
+
+# Release signing files
+android/key.properties
+android/upload-keystore.jks
+
+android/upload-keystore.base64

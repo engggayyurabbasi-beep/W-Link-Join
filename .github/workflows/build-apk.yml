@@ -1,4 +1,5 @@
-name: Build W-Link Join Direct APK
+
+name: Build W-Link Join APK and Signed AAB
 
 on:
   workflow_dispatch:
@@ -36,6 +37,25 @@ jobs:
           yes | "$SDKMANAGER" --licenses
           "$SDKMANAGER" "ndk;30.0.16248370"
 
+      - name: Configure Android Release Signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          test -n "$STORE_PASSWORD"
+          test -n "$KEY_PASSWORD"
+          test -n "$KEY_ALIAS"
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/upload-keystore.jks
+          printf '%s\n' \
+            "storePassword=$STORE_PASSWORD" \
+            "keyPassword=$KEY_PASSWORD" \
+            "keyAlias=$KEY_ALIAS" \
+            "storeFile=upload-keystore.jks" \
+            > android/key.properties
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -45,11 +65,16 @@ jobs:
       - name: Build Debug APK
         run: flutter build apk --debug
 
-      - name: Publish Direct APK
+      - name: Build Signed Release AAB
+        run: flutter build appbundle --release
+
+      - name: Publish APK and AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: debug-build-${{ github.run_number }}
-          name: W-Link Join Debug Build ${{ github.run_number }}
+          tag_name: release-build-${{ github.run_number }}
+          name: W-Link Join Release Build ${{ github.run_number }}
           prerelease: true
           make_latest: false
-          files: build/app/outputs/flutter-apk/app-debug.apk
+          files: |
+            build/app/outputs/flutter-apk/app-debug.apk
+            build/app/outputs/bundle/release/app-release.aab
