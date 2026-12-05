@@ -106,31 +106,51 @@ AppLanguage _initialLanguage = AppLanguage.english;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-  await MobileAds.instance.initialize();
 
+  var firebaseReady = false;
   try {
-    final guestUser = await FirebaseAuthService.ensureGuestSignIn();
-    debugPrint('Firebase guest authentication ready: ${guestUser.uid}');
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+    firebaseReady = true;
+    debugPrint('WLINK_STARTUP: Firebase initialized successfully');
   } catch (error, stackTrace) {
-    debugPrint('Firebase guest authentication unavailable');
-    debugPrint('$error');
+    debugPrint('WLINK_STARTUP: Firebase initialization failed: $error');
     debugPrintStack(stackTrace: stackTrace);
   }
 
-  debugPrint('AdMob disabled for startup testing');
+  if (firebaseReady) {
+    try {
+      final guestUser = await FirebaseAuthService.ensureGuestSignIn();
+      debugPrint('Firebase guest authentication ready: ${guestUser.uid}');
+    } catch (error, stackTrace) {
+      debugPrint('Firebase guest authentication unavailable: $error');
+      debugPrintStack(stackTrace: stackTrace);
+    }
+  } else {
+    debugPrint('WLINK_STARTUP: Guest sign-in skipped because Firebase is unavailable');
+  }
+
+  try {
+    await MobileAds.instance.initialize();
+    debugPrint('WLINK_STARTUP: AdMob initialized successfully');
+  } catch (error, stackTrace) {
+    debugPrint('WLINK_STARTUP: AdMob initialization failed: $error');
+    debugPrintStack(stackTrace: stackTrace);
+  }
 
   try {
     final prefs = await SharedPreferences.getInstance();
     _initialThemeMode = prefs.getString("wlink_theme") == "dark"
         ? ThemeMode.dark
         : ThemeMode.light;
-  } catch (e, stackTrace) {
-    debugPrint("SharedPreferences initialization failed");
+  } catch (error, stackTrace) {
+    debugPrint('WLINK_STARTUP: SharedPreferences initialization failed: $error');
     debugPrintStack(stackTrace: stackTrace);
     _initialThemeMode = ThemeMode.light;
   }
 
+  debugPrint('WLINK_STARTUP: Calling runApp');
   runApp(const ProviderScope(child: WLinkJoinApp()));
 }
 
