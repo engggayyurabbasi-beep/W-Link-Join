@@ -10,6 +10,7 @@ import 'package:cloud_functions/cloud_functions.dart';
 import 'firebase_options.dart';
 import 'services/firebase_auth_service.dart';
 import 'services/membership_service.dart';
+import 'services/firebase_storage_service.dart';
 
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
@@ -179,8 +180,8 @@ final savedGroupIdsProvider = FutureProvider<List<String>>(
   (ref) => ref.watch(groupRepositoryProvider).getSavedIds(),
 );
 
-final mySubmissionsProvider = FutureProvider<List<GroupModel>>(
-  (ref) => ref.watch(groupRepositoryProvider).getGroups(),
+final mySubmissionsProvider = StreamProvider<List<GroupModel>>(
+  (ref) => ref.watch(firestoreGroupRepositoryProvider).watchMyGroups(),
 );
 
 
@@ -1757,30 +1758,23 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
 
     try {
       final now = DateTime.now();
-      final monthKey =
-          'wlink_free_submissions_${now.year}_${now.month.toString().padLeft(2, '0')}';
-      final prefs = await SharedPreferences.getInstance();
-      final used = prefs.getInt(monthKey) ?? 0;
-      const monthlyLimit = 4;
+      final groupId = now.microsecondsSinceEpoch.toString();
 
-      if (used >= monthlyLimit) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Monthly Free Plan limit reached. You can submit 4 groups per month.',
-            ),
-          ),
+      var imageUrl = '';
+
+      if (selectedImagePath != null) {
+        imageUrl = await FirebaseStorageService().uploadGroupImage(
+          groupId: groupId,
+          imageFile: File(selectedImagePath!),
         );
-        return;
       }
 
       final group = GroupModel(
-        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        id: groupId,
         name: nameController.text.trim(),
         currentLink: currentLinkController.text.trim(),
         previousLink: '',
-        imageUrl: selectedImagePath ?? '',
+        imageUrl: imageUrl,
         category: categoryController.text.trim(),
         subcategory: '',
         country: countryController.text.trim(),
@@ -1795,21 +1789,27 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
         createdAt: now,
       );
 
-      await ref.read(groupRepositoryProvider).saveGroup(group);
-      await prefs.setInt(monthKey, used + 1);
+      await ref
+          .read(firestoreGroupRepositoryProvider)
+          .submitGroup(group);
+
+      ref.invalidate(mySubmissionsProvider);
+      ref.invalidate(groupsProvider);
+      ref.invalidate(membershipStatusProvider);
 
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Group saved on this device successfully.'),
+          content: Text('Group submitted successfully for review.'),
         ),
       );
       context.go('/profile');
     } catch (error) {
       if (!mounted) return;
+
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not save group: $error')),
+        SnackBar(content: Text('Group submission failed: $error')),
       );
     } finally {
       if (mounted) setState(() => _isSaving = false);
@@ -1834,40 +1834,10 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
                   ? 'अपने Group की जानकारी दें'
                   : 'Group information',
               subtitle: isHindi
-                  ? 'सभी जानकारी सही भरें। अभी Group केवल इसी डिवाइस में सेव होगा, ऑनलाइन प्रकाशित नहीं होगा।'
-                  : 'Provide accurate details. Groups are saved only on this device and are not published online in this version.',
+                  ? 'सभी जानकारी सही भरें। Submit करने के बाद आपका Group Firebase पर Review के लिए भेजा जाएगा।'
+                  : 'Provide accurate details. After submission, your group will be saved to Firebase for review.',
             ),
             const SizedBox(height: 12),
-            Builder(
-              builder: (context) {
-                final now = DateTime.now();
-                final monthKey =
-                    'wlink_free_submissions_${now.year}_${now.month.toString().padLeft(2, '0')}';
-
-                return FutureBuilder<int>(
-                  future: SharedPreferences.getInstance().then(
-                    (prefs) => prefs.getInt(monthKey) ?? 0,
-                  ),
-                  builder: (context, snapshot) {
-                    final count = snapshot.data ?? 0;
-                    final remaining = (4 - count).clamp(0, 4);
-
-                    return Card(
-                      child: ListTile(
-                        leading: const Icon(Icons.hourglass_top),
-                        title: Text(
-                          'Free submissions remaining: $remaining / 4',
-                        ),
-                        subtitle: Text(
-                          'Used this month: $count / 4. Resets on the 1st.',
-                        ),
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-            const SizedBox(height: 20),
             _FieldLabel('Group Image (Optional)'),
             Card(
               child: Padding(
@@ -2665,7 +2635,7 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
           ),
           const SizedBox(height: 12),
           Text(
-            'Guest users can explore, join and save groups. Free Plan allows 2 group submissions per month.',
+            'Guest users can explore, join and save groups. Free Plan allows 4 group submissions per month.',
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodySmall,
           ),
@@ -2704,7 +2674,7 @@ class MySubmissionsScreen extends ConsumerWidget {
             return EmptyState(
               icon: Icons.group_add_outlined,
               title: 'No submissions yet',
-              message: 'Groups saved on this device will appear here.',
+              message: 'Your Firebase group submissions will appear here.',
               action: FilledButton(
                 onPressed: () => context.push('/submit'),
                 child: const Text('Submit a Group'),
@@ -3342,12 +3312,7 @@ class GroupDetailsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isHindi = _isHindi;
-    final firebaseGroupsAsync = ref.watch(groupsProvider);
-    final localGroups =
-        ref.watch(mySubmissionsProvider).valueOrNull ?? <GroupModel>[];
-    final groupsAsync = AsyncValue.data(
-      [...(firebaseGroupsAsync.valueOrNull ?? <GroupModel>[]), ...localGroups],
-    );
+    final groupsAsync = ref.watch(groupsProvider);
     final savedAsync = ref.watch(savedGroupIdsProvider);
 
     return groupsAsync.when(
@@ -3369,9 +3334,9 @@ class GroupDetailsScreen extends ConsumerWidget {
       ),
       data: (groups) {
         final matches = groups.where((group) => group.id == groupId).toList();
-        final localMatches = localGroups.where((group) => group.id == groupId).toList();
 
-        if (matches.isEmpty && localMatches.isEmpty) {
+
+        if (matches.isEmpty) {
           return PageScaffold(
             title: isHindi ? 'Group Details' : 'Group Details',
             body: EmptyState(
@@ -3379,7 +3344,7 @@ class GroupDetailsScreen extends ConsumerWidget {
               title: isHindi ? 'Group उपलब्ध नहीं है' : 'Group unavailable',
               message: isHindi
                   ? 'यह Group इस फोन में नहीं मिला।'
-                  : 'This group was not found on this device.',
+                  : 'This group is not available or has not been approved yet.',
               action: OutlinedButton(
                 onPressed: () => context.go('/explore'),
                 child: Text(isHindi ? 'वापस जाएँ' : 'Go back'),
@@ -3388,7 +3353,7 @@ class GroupDetailsScreen extends ConsumerWidget {
           );
         }
 
-        final group = localMatches.isNotEmpty ? localMatches.first : matches.first;
+        final group = matches.first;
 
         return savedAsync.when(
           loading: () => Scaffold(

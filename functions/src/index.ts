@@ -432,7 +432,7 @@ export const getMembershipStatus = onCall(
       membership?.lifetime === true;
 
     let planId = "free";
-    let monthlyLimit = 2;
+    let monthlyLimit = 4;
 
     if (subscriptionActive && subscriptionPlan === "unlimited_premium") {
       planId = "unlimited_premium";
@@ -441,10 +441,10 @@ export const getMembershipStatus = onCall(
       subscriptionActive && subscriptionPlan === "ad_free"
     ) {
       planId = "ad_free";
-      monthlyLimit = 10;
+      monthlyLimit = 16;
     } else if (lifetimeAdFree) {
       planId = "ad_free";
-      monthlyLimit = 10;
+      monthlyLimit = 16;
     }
 
     return {
@@ -969,10 +969,10 @@ export const submitGroup = onCall(
       const planId = membershipActive ?
         membership?.planId : "free";
 
-      let monthlyLimit = 2;
+      let monthlyLimit = 4;
 
       if (planId === "ad_free") {
-        monthlyLimit = 10;
+        monthlyLimit = 16;
       } else if (planId === "unlimited_premium") {
         monthlyLimit = Number.POSITIVE_INFINITY;
       }
@@ -983,8 +983,8 @@ export const submitGroup = onCall(
 
       if (used >= monthlyLimit) {
         const message = planId === "ad_free" ?
-          "Ad-Free Plan limit reached. You can submit 10 groups per month." :
-          "Free Plan limit reached. You can submit 2 groups per month.";
+          "Ad-Free Plan limit reached. You can submit 16 groups per month." :
+          "Free Plan limit reached. You can submit 4 groups per month.";
 
         throw new HttpsError(
           "resource-exhausted",
