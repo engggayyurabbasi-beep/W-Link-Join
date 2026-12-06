@@ -652,18 +652,34 @@ function getGroupInput(value: unknown): GroupInput {
  * @return {string} Normalized invite link.
  */
 function normalizeWhatsAppLink(value: string): string {
-  const match = value.trim().match(
-    /^https:\/\/chat\.whatsapp\.com\/([A-Za-z0-9_-]+)\/?$/,
-  );
+  let parsed: URL;
 
-  if (!match) {
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    throw new HttpsError(
+      "invalid-argument",
+      "Only valid WhatsApp Group Invite Links are allowed.",
+    );
+  }
+
+  const inviteCode = parsed.pathname.replace(/^\/+|\/+$/g, "");
+
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname.toLowerCase() !== "chat.whatsapp.com" ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(inviteCode)
+  ) {
     throw new HttpsError(
       "invalid-argument",
       "Only WhatsApp Group Invite Links are allowed.",
     );
   }
 
-  return `https://chat.whatsapp.com/${match[1]}`;
+  return `https://chat.whatsapp.com/${inviteCode}`;
 }
 
 /**
