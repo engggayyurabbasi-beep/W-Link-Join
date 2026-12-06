@@ -1809,7 +1809,13 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Group submission failed: $error')),
+        SnackBar(
+          content: Text(
+            error is FirebaseFunctionsException && error.code == 'already-exists'
+                ? 'This WhatsApp group link has already been submitted.'
+                : 'Could not submit your group. Please try again.',
+          ),
+        ),
       );
     } finally {
       if (mounted) setState(() => _isSaving = false);
