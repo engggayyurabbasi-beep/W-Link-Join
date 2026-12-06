@@ -9,7 +9,6 @@ import 'package:cloud_functions/cloud_functions.dart';
 
 import 'firebase_options.dart';
 import 'services/firebase_auth_service.dart';
-import 'services/firebase_storage_service.dart';
 import 'services/membership_service.dart';
 
 import 'package:image_picker/image_picker.dart';
@@ -180,6 +179,10 @@ final savedGroupIdsProvider = FutureProvider<List<String>>(
   (ref) => ref.watch(groupRepositoryProvider).getSavedIds(),
 );
 
+final mySubmissionsProvider = FutureProvider<List<GroupModel>>(
+  (ref) => ref.watch(groupRepositoryProvider).getGroups(),
+);
+
 
 final appRouterProvider = Provider<GoRouter>((ref) {
   return GoRouter(
@@ -206,6 +209,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/saved',
             builder: (context, state) => const SavedGroupsScreen(),
+          ),
+          GoRoute(
+            path: '/my-submissions',
+            builder: (context, state) => const MySubmissionsScreen(),
           ),
           GoRoute(
             path: '/profile',
@@ -1749,22 +1756,31 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
     setState(() => _isSaving = true);
 
     try {
-      final groupId = DateTime.now().microsecondsSinceEpoch.toString();
-      String imageUrl = '';
+      final now = DateTime.now();
+      final monthKey =
+          'wlink_free_submissions_${now.year}_${now.month.toString().padLeft(2, '0')}';
+      final prefs = await SharedPreferences.getInstance();
+      final used = prefs.getInt(monthKey) ?? 0;
+      const monthlyLimit = 4;
 
-      if (selectedImagePath != null) {
-        imageUrl = await FirebaseStorageService().uploadGroupImage(
-          groupId: groupId,
-          imageFile: File(selectedImagePath!),
+      if (used >= monthlyLimit) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Monthly Free Plan limit reached. You can submit 4 groups per month.',
+            ),
+          ),
         );
+        return;
       }
 
       final group = GroupModel(
-        id: groupId,
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
         name: nameController.text.trim(),
         currentLink: currentLinkController.text.trim(),
         previousLink: '',
-        imageUrl: imageUrl,
+        imageUrl: selectedImagePath ?? '',
         category: categoryController.text.trim(),
         subcategory: '',
         country: countryController.text.trim(),
@@ -1775,23 +1791,26 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
         rules: '',
         ownerContact: ownerContactController.text.trim(),
         showOwnerContact: showOwnerContact,
-        createdAt: DateTime.now(),
+        approvalStatus: 'pending',
+        createdAt: now,
       );
 
-      await ref.read(firestoreGroupRepositoryProvider).submitGroup(group);
-      ref.invalidate(groupsProvider);
+      await ref.read(groupRepositoryProvider).saveGroup(group);
+      await prefs.setInt(monthKey, used + 1);
 
       if (!mounted) return;
 
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Group submitted successfully.')));
-
-      context.go('/explore');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Group saved on this device successfully.'),
+        ),
+      );
+      context.go('/profile');
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(error.toString())));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not save group: $error')),
+      );
     } finally {
       if (mounted) setState(() => _isSaving = false);
     }
@@ -1831,16 +1850,16 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
                   ),
                   builder: (context, snapshot) {
                     final count = snapshot.data ?? 0;
-                    final remaining = (2 - count).clamp(0, 2);
+                    final remaining = (4 - count).clamp(0, 4);
 
                     return Card(
                       child: ListTile(
                         leading: const Icon(Icons.hourglass_top),
                         title: Text(
-                          'Free submissions remaining: $remaining / 2',
+                          'Free submissions remaining: $remaining / 4',
                         ),
                         subtitle: Text(
-                          'Used this month: $count / 2. Resets on the 1st.',
+                          'Used this month: $count / 4. Resets on the 1st.',
                         ),
                       ),
                     );
@@ -2500,7 +2519,7 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
                         ?.copyWith(fontWeight: FontWeight.w900),
                   ),
                   const Divider(height: 24),
-                  _feature('2 new group submissions per month'),
+                  _feature('4 new group submissions per month'),
                   _feature('Advertisements will be shown'),
                   _feature('Monthly limit resets on the 1st day of each month'),
                 ],
@@ -2535,7 +2554,7 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'Ad-free access with 10 new group submissions per month.',
+                    'Ad-free access with 16 new group submissions per month.',
                   ),
                   const Divider(height: 24),
                   _priceOption('Monthly', '₹75'),
@@ -2545,7 +2564,7 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
                   _priceOption('Lifetime', '₹1,100'),
                   const Divider(height: 20),
                   _feature('No advertisements'),
-                  _feature('10 new group submissions per month'),
+                  _feature('16 new group submissions per month'),
                   _feature('Monthly submission limit resets on the 1st'),
                 ],
               ),
@@ -2656,6 +2675,110 @@ class _MembershipPlansScreenState extends State<MembershipPlansScreen> {
   }
 }
 
+class MySubmissionsScreen extends ConsumerWidget {
+  const MySubmissionsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final submissionsAsync = ref.watch(mySubmissionsProvider);
+
+    return PageScaffold(
+      title: 'My Submissions',
+      body: submissionsAsync.when(
+        loading: () => const Center(child: CircularProgressIndicator()),
+        error: (error, stack) => Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Could not load your submissions.'),
+              const SizedBox(height: 12),
+              OutlinedButton(
+                onPressed: () => ref.invalidate(mySubmissionsProvider),
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
+        data: (groups) {
+          if (groups.isEmpty) {
+            return EmptyState(
+              icon: Icons.group_add_outlined,
+              title: 'No submissions yet',
+              message: 'Groups saved on this device will appear here.',
+              action: FilledButton(
+                onPressed: () => context.push('/submit'),
+                child: const Text('Submit a Group'),
+              ),
+            );
+          }
+
+          return RefreshIndicator(
+            onRefresh: () async => ref.invalidate(mySubmissionsProvider),
+            child: ListView.builder(
+              padding: const EdgeInsets.all(12),
+              itemCount: groups.length,
+              itemBuilder: (context, index) {
+                final group = groups[index];
+
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.all(12),
+                    leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: _buildGroupImage(
+                        group.imageUrl,
+                        width: 52,
+                        height: 52,
+                        fit: BoxFit.cover,
+                        errorBuilder: (context, error, stack) =>
+                            const SizedBox(
+                              width: 52,
+                              height: 52,
+                              child: Icon(Icons.groups_outlined),
+                            ),
+                      ),
+                    ),
+                    title: Text(
+                      group.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('${group.category} • ${group.city}, ${group.country}'),
+                          const SizedBox(height: 5),
+                          const Text(
+                            'Pending • Saved on this device only',
+                            style: TextStyle(
+                              color: Colors.orange,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            'Added: ${group.createdAt.day.toString().padLeft(2, '0')}/${group.createdAt.month.toString().padLeft(2, '0')}/${group.createdAt.year}',
+                          ),
+                        ],
+                      ),
+                    ),
+                    isThreeLine: true,
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => context.push('/group/${group.id}'),
+                  ),
+                );
+              },
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
 class ProfileScreen extends ConsumerWidget {
   const ProfileScreen({super.key});
 
@@ -2726,6 +2849,12 @@ class ProfileScreen extends ConsumerWidget {
             title: 'Membership Plans',
             subtitle: 'Explore Ad-Free and Unlimited plans',
             onTap: () => context.push('/membership'),
+          ),
+          FeatureTile(
+            icon: Icons.list_alt_outlined,
+            title: 'My Submissions',
+            subtitle: 'View groups saved on this device',
+            onTap: () => context.push('/my-submissions'),
           ),
           FeatureTile(
             icon: Icons.analytics_outlined,
@@ -3213,7 +3342,12 @@ class GroupDetailsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isHindi = _isHindi;
-    final groupsAsync = ref.watch(groupsProvider);
+    final firebaseGroupsAsync = ref.watch(groupsProvider);
+    final localGroups =
+        ref.watch(mySubmissionsProvider).valueOrNull ?? <GroupModel>[];
+    final groupsAsync = AsyncValue.data(
+      [...(firebaseGroupsAsync.valueOrNull ?? <GroupModel>[]), ...localGroups],
+    );
     final savedAsync = ref.watch(savedGroupIdsProvider);
 
     return groupsAsync.when(
@@ -3234,9 +3368,10 @@ class GroupDetailsScreen extends ConsumerWidget {
         ),
       ),
       data: (groups) {
-        final matches = groups.where((group) => group.id == groupId);
+        final matches = groups.where((group) => group.id == groupId).toList();
+        final localMatches = localGroups.where((group) => group.id == groupId).toList();
 
-        if (matches.isEmpty) {
+        if (matches.isEmpty && localMatches.isEmpty) {
           return PageScaffold(
             title: isHindi ? 'Group Details' : 'Group Details',
             body: EmptyState(
@@ -3253,7 +3388,7 @@ class GroupDetailsScreen extends ConsumerWidget {
           );
         }
 
-        final group = matches.first;
+        final group = localMatches.isNotEmpty ? localMatches.first : matches.first;
 
         return savedAsync.when(
           loading: () => Scaffold(
