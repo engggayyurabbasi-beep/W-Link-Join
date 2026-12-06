@@ -146,6 +146,7 @@ service cloud.firestore {
         && data.language is string
         && validDescription(data.description)
         && data.rules is string
+        && data.rules == ''
         && data.ownerContact is string
         && data.showOwnerContact is bool
         && (

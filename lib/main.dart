@@ -30,7 +30,8 @@ import 'models/group_model.dart';
 import 'data/group_repository.dart';
 import 'data/firestore_group_repository.dart';
 import 'data/group_categories.dart';
-import 'admin/admin_login_screen.dart';
+
+bool _isHindi = false;
 
 class _WordLimitFormatter extends TextInputFormatter {
   _WordLimitFormatter(this.maxWords);
@@ -102,7 +103,6 @@ class WLinkInterstitialController {
 /// Connect Firebase/Firestore/Storage before enabling real data operations.
 
 ThemeMode _initialThemeMode = ThemeMode.light;
-AppLanguage _initialLanguage = AppLanguage.english;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -159,7 +159,6 @@ Future<void> main() async {
 // -----------------------------------------------------------------------------
 
 final themeModeProvider = StateProvider<ThemeMode>((ref) => _initialThemeMode);
-final languageProvider = StateProvider<AppLanguage>((ref) => _initialLanguage);
 
 final groupRepositoryProvider = Provider<GroupRepository>(
   (ref) => GroupRepository(),
@@ -181,7 +180,6 @@ final savedGroupIdsProvider = FutureProvider<List<String>>(
   (ref) => ref.watch(groupRepositoryProvider).getSavedIds(),
 );
 
-enum AppLanguage { hindi, english }
 
 final appRouterProvider = Provider<GoRouter>((ref) {
   return GoRouter(
@@ -231,10 +229,6 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/settings',
         builder: (context, state) => const SettingsScreen(),
-      ),
-      GoRoute(
-        path: '/admin',
-        builder: (context, state) => const AdminLoginScreen(),
       ),
     ],
   );
@@ -392,19 +386,6 @@ class AppTheme {
 // LOCALIZATION HELPERS
 // -----------------------------------------------------------------------------
 
-class T {
-  static String get(AppLanguage language, String hindi, String english) =>
-      language == AppLanguage.hindi ? hindi : english;
-}
-
-String tr(WidgetRef ref, String hindi, String english) =>
-    T.get(ref.watch(languageProvider), hindi, english);
-
-String trContext(BuildContext context, String hindi, String english) {
-  final container = ProviderScope.containerOf(context);
-  return T.get(container.read(languageProvider), hindi, english);
-}
-
 // -----------------------------------------------------------------------------
 // APP SHELL AND NAVIGATION
 // -----------------------------------------------------------------------------
@@ -425,11 +406,7 @@ class AppShell extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final location = GoRouterState.of(context).uri.path;
     final selected = _indexForLocation(location);
-    final language = ref.watch(languageProvider);
-
-    final labels = language == AppLanguage.hindi
-        ? ['होम', 'खोजें', 'जोड़ें', 'सेव', 'प्रोफाइल']
-        : ['Home', 'Explore', 'Submit', 'Saved', 'Profile'];
+    const labels = ['Home', 'Explore', 'Submit', 'Saved', 'Profile'];
 
     return Scaffold(
       body: child,
@@ -822,8 +799,7 @@ class HomeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final language = ref.watch(languageProvider);
-    final isHindi = language == AppLanguage.hindi;
+    final isHindi = _isHindi;
     final groupsAsync = ref.watch(groupsProvider);
 
     return Scaffold(
@@ -1154,7 +1130,7 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isHindi = ref.watch(languageProvider) == AppLanguage.hindi;
+    final isHindi = _isHindi;
     final groupsAsync = ref.watch(groupsProvider);
 
     return Scaffold(
@@ -1500,11 +1476,19 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
 
   String? requiredValidator(String? value) {
     if (value == null || value.trim().isEmpty) {
-      return trContext(
-        context,
-        'यह जानकारी आवश्यक है',
-        'This field is required',
-      );
+      return 'This field is required';
+    }
+    return null;
+  }
+
+  String? descriptionValidator(String? value) {
+    final description = value?.trim() ?? '';
+    if (description.isEmpty) {
+      return 'This field is required';
+    }
+    final words = description.split(RegExp(r'\s+'));
+    if (words.length > 50) {
+      return 'Description must not exceed 50 words';
     }
     return null;
   }
@@ -1512,42 +1496,26 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
   String? ownerContactValidator(String? value) {
     final contact = value?.trim() ?? '';
     if (showOwnerContact && contact.isEmpty) {
-      return trContext(
-        context,
-        'Public Contact के लिए मोबाइल नंबर जरूरी है',
-        'Phone number is required when public contact is enabled',
-      );
+      return 'Phone number is required when public contact is enabled';
     }
     if (contact.isEmpty) return null;
     final normalized = contact.replaceAll(RegExp(r'[\s\-()]'), '');
     if (!RegExp(r'^\+?[0-9]{7,15}$').hasMatch(normalized)) {
-      return trContext(
-        context,
-        'सही मोबाइल नंबर दर्ज करें',
-        'Enter a valid phone number',
-      );
+      return 'Enter a valid phone number';
     }
     return null;
   }
 
   String? inviteLinkValidator(String? value) {
     if (value == null || value.trim().isEmpty) {
-      return trContext(
-        context,
-        'Invite Link आवश्यक है',
-        'Invite link is required',
-      );
+      return 'Invite link is required';
     }
     final uri = Uri.tryParse(value.trim());
     if (uri == null ||
         uri.scheme != 'https' ||
         uri.host.toLowerCase() != 'chat.whatsapp.com' ||
         uri.pathSegments.isEmpty) {
-      return trContext(
-        context,
-        'सही WhatsApp Group Invite Link दर्ज करें',
-        'Enter a valid WhatsApp Group invite link',
-      );
+      return 'Enter a valid WhatsApp Group invite link';
     }
     return null;
   }
@@ -1831,7 +1799,7 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isHindi = ref.watch(languageProvider) == AppLanguage.hindi;
+    final isHindi = _isHindi;
 
     return Scaffold(
       appBar: AppBar(
@@ -2108,8 +2076,8 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
             _FieldLabel('Group Description & Rules *'),
             TextFormField(
               controller: descriptionController,
-              validator: requiredValidator,
-              inputFormatters: [_WordLimitFormatter(100)],
+              validator: descriptionValidator,
+              inputFormatters: [_WordLimitFormatter(50)],
               minLines: 4,
               maxLines: 7,
               decoration: const InputDecoration(
@@ -2254,7 +2222,7 @@ class SavedGroupsScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isHindi = ref.watch(languageProvider) == AppLanguage.hindi;
+    final isHindi = _isHindi;
     final groupsAsync = ref.watch(groupsProvider);
     final savedAsync = ref.watch(savedGroupIdsProvider);
 
@@ -2693,7 +2661,7 @@ class ProfileScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isHindi = ref.watch(languageProvider) == AppLanguage.hindi;
+    final isHindi = _isHindi;
     return PageScaffold(
       title: isHindi ? 'प्रोफाइल' : 'Profile',
       body: ListView(
@@ -2778,7 +2746,7 @@ class ProfileScreen extends ConsumerWidget {
             title: isHindi ? 'Settings' : 'Settings',
             subtitle: isHindi
                 ? 'Language और Theme बदलें'
-                : 'Change language and theme',
+                : 'Change app theme',
             onTap: () => context.push('/settings'),
           ),
         ],
@@ -3123,14 +3091,6 @@ class SettingsScreen extends ConsumerWidget {
             ),
           ),
 
-          _sectionTitle(context, 'Administration'),
-          FeatureTile(
-            icon: Icons.admin_panel_settings_outlined,
-            title: 'Admin Login',
-            subtitle: 'Secure access for authorized administrators',
-            onTap: () => context.push('/admin'),
-          ),
-
           _sectionTitle(context, 'Membership & Account'),
           FeatureTile(
             icon: Icons.workspace_premium_outlined,
@@ -3252,7 +3212,7 @@ class GroupDetailsScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isHindi = ref.watch(languageProvider) == AppLanguage.hindi;
+    final isHindi = _isHindi;
     final groupsAsync = ref.watch(groupsProvider);
     final savedAsync = ref.watch(savedGroupIdsProvider);
 
