@@ -1785,7 +1785,7 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
         rules: '',
         ownerContact: ownerContactController.text.trim(),
         showOwnerContact: showOwnerContact,
-        approvalStatus: 'pending',
+        approvalStatus: 'approved',
         createdAt: now,
       );
 
@@ -1801,7 +1801,7 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Group submitted successfully for review.'),
+          content: Text('Group published successfully. It is now live on Explore.'),
         ),
       );
       context.go('/profile');
@@ -2728,10 +2728,18 @@ class MySubmissionsScreen extends ConsumerWidget {
                         children: [
                           Text('${group.category} • ${group.city}, ${group.country}'),
                           const SizedBox(height: 5),
-                          const Text(
-                            'Pending • Saved on this device only',
+                          Text(
+                            group.approvalStatus == 'approved'
+                                ? 'Live • Public on Explore'
+                                : group.approvalStatus == 'rejected'
+                                    ? 'Rejected'
+                                    : 'Pending',
                             style: TextStyle(
-                              color: Colors.orange,
+                              color: group.approvalStatus == 'approved'
+                                  ? Colors.green
+                                  : group.approvalStatus == 'rejected'
+                                      ? Colors.red
+                                      : Colors.orange,
                               fontWeight: FontWeight.w600,
                             ),
                           ),

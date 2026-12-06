@@ -873,7 +873,7 @@ function groupDocumentData(
     ownerContact: group.ownerContact,
     showOwnerContact: group.showOwnerContact,
     ownerUid: uid,
-    approvalStatus: "pending",
+    approvalStatus: "approved",
     verificationStatus: isNew ? "pending" : undefined,
     viewCount: isNew ? 0 : undefined,
     joinClickCount: isNew ? 0 : undefined,
@@ -1109,7 +1109,7 @@ export const updateGroup = onCall(
         rules: group.rules,
         ownerContact: group.ownerContact,
         showOwnerContact: group.showOwnerContact,
-        approvalStatus: "pending",
+        approvalStatus: "approved",
         verificationStatus: "pending",
         updatedAt: FieldValue.serverTimestamp(),
       };

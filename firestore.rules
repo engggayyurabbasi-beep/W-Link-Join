@@ -154,7 +154,7 @@ service cloud.firestore {
           || data.ownerContact == ''
         )
         && data.ownerUid is string
-        && data.approvalStatus == 'pending'
+        && data.approvalStatus == 'approved'
         && data.verificationStatus == 'pending'
         && data.viewCount == 0
         && data.joinClickCount == 0
