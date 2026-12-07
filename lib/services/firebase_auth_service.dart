@@ -88,10 +88,17 @@ class FirebaseAuthService {
 
   /// Links an existing guest account to an email without changing its UID.
   static Future<User> registerWithEmail({
+    required String displayName,
     required String email,
     required String password,
   }) async {
+    final normalizedName = displayName.trim();
     final normalizedEmail = email.trim().toLowerCase();
+
+    if (normalizedName.isEmpty) {
+      throw ArgumentError('Please enter your full name.');
+    }
+
     final credential = EmailAuthProvider.credential(
       email: normalizedEmail,
       password: password,
@@ -116,8 +123,16 @@ class FirebaseAuthService {
       throw StateError('Email registration returned no user.');
     }
 
-    await user.sendEmailVerification();
-    return user;
+    await user.updateDisplayName(normalizedName);
+    await user.reload();
+
+    final updatedUser = _auth.currentUser;
+    if (updatedUser == null) {
+      throw StateError('Could not reload the registered account.');
+    }
+
+    await updatedUser.sendEmailVerification();
+    return updatedUser;
   }
 
   static Future<User> signInWithEmail({

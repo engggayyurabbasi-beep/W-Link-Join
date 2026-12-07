@@ -230,7 +230,11 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/login',
-            builder: (context, state) => const EmailAuthScreen(),
+            builder: (context, state) => const EmailLoginScreen(),
+          ),
+          GoRoute(
+            path: '/register',
+            builder: (context, state) => const EmailRegisterScreen(),
           ),
           GoRoute(
             path: '/profile',
@@ -3012,20 +3016,19 @@ class MySubmissionsScreen extends ConsumerWidget {
   }
 }
 
-class EmailAuthScreen extends StatefulWidget {
-  const EmailAuthScreen({super.key});
+class EmailLoginScreen extends StatefulWidget {
+  const EmailLoginScreen({super.key});
 
   @override
-  State<EmailAuthScreen> createState() => _EmailAuthScreenState();
+  State<EmailLoginScreen> createState() => _EmailLoginScreenState();
 }
 
-class _EmailAuthScreenState extends State<EmailAuthScreen> {
+class _EmailLoginScreenState extends State<EmailLoginScreen> {
   final _formKey = GlobalKey<FormState>();
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
 
-  bool _isRegistering = false;
-  bool _isLoading = false;
+  bool _loading = false;
   bool _obscurePassword = true;
 
   @override
@@ -3035,194 +3038,427 @@ class _EmailAuthScreenState extends State<EmailAuthScreen> {
     super.dispose();
   }
 
-  void _showMessage(String message) {
+  void _message(String value) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(value)));
   }
 
-  Future<void> _submit() async {
-    if (_isLoading || !(_formKey.currentState?.validate() ?? false)) {
+  Future<void> _login() async {
+    if (_loading || !(_formKey.currentState?.validate() ?? false)) {
       return;
     }
 
-    setState(() => _isLoading = true);
+    setState(() => _loading = true);
 
     try {
-      if (_isRegistering) {
-        await FirebaseAuthService.registerWithEmail(
-          email: _emailController.text,
-          password: _passwordController.text,
+      await FirebaseAuthService.signInWithEmail(
+        email: _emailController.text,
+        password: _passwordController.text,
+      );
+
+      final verified = await FirebaseAuthService.reloadCurrentUser();
+
+      if (!verified) {
+        _message(
+          'Please verify your email first. Check your inbox and try again.',
         );
-
-        if (!mounted) return;
-        _showMessage(
-          'Account created. Please verify your email using the link sent to your inbox.',
-        );
-      } else {
-        await FirebaseAuthService.signInWithEmail(
-          email: _emailController.text,
-          password: _passwordController.text,
-        );
-
-        final verified = await FirebaseAuthService.reloadCurrentUser();
-
-        if (!verified) {
-          if (!mounted) return;
-          _showMessage(
-            'Please verify your email first. Check your inbox and try again.',
-          );
-          return;
-        }
-
-        await FirebaseAuthService.registerCurrentDeviceSession();
-
-        if (!mounted) return;
-        _showMessage('Login successful. This device is now registered.');
-        context.pop();
+        return;
       }
+
+      await FirebaseAuthService.registerCurrentDeviceSession();
+
+      if (!mounted) return;
+      _message('Login successful. This device is now registered.');
+      context.pop();
     } on FirebaseAuthException catch (error) {
-      _showMessage(error.message ?? 'Authentication failed. Please try again.');
+      final message = switch (error.code) {
+        'invalid-credential' ||
+        'wrong-password' ||
+        'user-not-found' => 'Incorrect email or password. Please try again.',
+        'invalid-email' => 'Please enter a valid email address.',
+        'too-many-requests' => 'Too many attempts. Please try again later.',
+        'user-disabled' => 'This account has been disabled.',
+        _ => error.message ?? 'Login failed. Please try again.',
+      };
+      _message(message);
     } catch (error) {
-      _showMessage(error.toString());
+      _message(error.toString());
     } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _forgotPassword() async {
     final email = _emailController.text.trim();
 
-    if (email.isEmpty || !email.contains('@')) {
-      _showMessage('Enter your email address first.');
+    if (email.isEmpty || !email.contains('@') || !email.contains('.')) {
+      _message('Enter your email address first.');
       return;
     }
 
     try {
       await FirebaseAuthService.sendPasswordReset(email);
-      _showMessage('Password reset link sent. Check your email.');
+      _message('Password reset link sent. Check your email.');
     } on FirebaseAuthException catch (error) {
-      _showMessage(error.message ?? 'Could not send password reset email.');
+      _message(error.message ?? 'Could not send password reset email.');
     } catch (error) {
-      _showMessage(error.toString());
+      _message(error.toString());
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final isGuest = FirebaseAuthService.isGuest;
-
     return Scaffold(
-      appBar: AppBar(
-        title: Text(_isRegistering ? 'Create Account' : 'Email Login'),
-      ),
+      appBar: AppBar(title: const Text('Login')),
       body: SafeArea(
-        child: Form(
-          key: _formKey,
-          child: ListView(
-            padding: const EdgeInsets.all(20),
-            children: [
-              Icon(
-                Icons.account_circle_outlined,
-                size: 72,
-                color: Theme.of(context).colorScheme.primary,
-              ),
-              const SizedBox(height: 16),
-              Text(
-                _isRegistering
-                    ? 'Create your W-Link Join account'
-                    : 'Welcome back',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _isRegistering && isGuest
-                    ? 'Your current Guest Account will be linked to this email. Your existing User ID and Groups will remain unchanged.'
-                    : 'Sign in using your registered email address.',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 24),
-              TextFormField(
-                controller: _emailController,
-                keyboardType: TextInputType.emailAddress,
-                textInputAction: TextInputAction.next,
-                autocorrect: false,
-                decoration: const InputDecoration(
-                  labelText: 'Email Address',
-                  prefixIcon: Icon(Icons.email_outlined),
-                  border: OutlineInputBorder(),
-                ),
-                validator: (value) {
-                  final email = value?.trim() ?? '';
-                  if (email.isEmpty ||
-                      !email.contains('@') ||
-                      !email.contains('.')) {
-                    return 'Enter a valid email address.';
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 16),
-              TextFormField(
-                controller: _passwordController,
-                obscureText: _obscurePassword,
-                textInputAction: TextInputAction.done,
-                onFieldSubmitted: (_) => _submit(),
-                decoration: InputDecoration(
-                  labelText: 'Password',
-                  prefixIcon: const Icon(Icons.lock_outline),
-                  border: const OutlineInputBorder(),
-                  suffixIcon: IconButton(
-                    onPressed: () =>
-                        setState(() => _obscurePassword = !_obscurePassword),
-                    icon: Icon(
-                      _obscurePassword
-                          ? Icons.visibility
-                          : Icons.visibility_off,
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Form(
+                key: _formKey,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Icon(
+                      Icons.account_circle_outlined,
+                      size: 76,
+                      color: Theme.of(context).colorScheme.primary,
                     ),
-                  ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Welcome Back',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Login to your W-Link Join account',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 32),
+                    TextFormField(
+                      controller: _emailController,
+                      keyboardType: TextInputType.emailAddress,
+                      textInputAction: TextInputAction.next,
+                      autocorrect: false,
+                      decoration: const InputDecoration(
+                        labelText: 'Email Address',
+                        prefixIcon: Icon(Icons.email_outlined),
+                        border: OutlineInputBorder(),
+                      ),
+                      validator: (value) {
+                        final email = value?.trim() ?? '';
+                        if (email.isEmpty ||
+                            !email.contains('@') ||
+                            !email.contains('.')) {
+                          return 'Enter a valid email address.';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 18),
+                    TextFormField(
+                      controller: _passwordController,
+                      obscureText: _obscurePassword,
+                      textInputAction: TextInputAction.done,
+                      onFieldSubmitted: (_) => _login(),
+                      decoration: InputDecoration(
+                        labelText: 'Password',
+                        prefixIcon: const Icon(Icons.lock_outline),
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          onPressed: () => setState(
+                            () => _obscurePassword = !_obscurePassword,
+                          ),
+                          icon: Icon(
+                            _obscurePassword
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                          ),
+                        ),
+                      ),
+                      validator: (value) {
+                        if (value == null || value.isEmpty) {
+                          return 'Enter your password.';
+                        }
+                        return null;
+                      },
+                    ),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: _loading ? null : _forgotPassword,
+                        child: const Text('Forgot Password?'),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      onPressed: _loading ? null : _login,
+                      child: _loading
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('Login'),
+                    ),
+                    const SizedBox(height: 20),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Flexible(child: Text("Don't have an account?")),
+                        TextButton(
+                          onPressed: _loading
+                              ? null
+                              : () => context.push('/register'),
+                          child: const Text('Create Account'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
-                validator: (value) {
-                  final password = value ?? '';
-                  if (password.isEmpty) return 'Enter your password.';
-                  if (_isRegistering && password.length < 6) {
-                    return 'Password must be at least 6 characters.';
-                  }
-                  return null;
-                },
               ),
-              if (!_isRegistering)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    onPressed: _isLoading ? null : _forgotPassword,
-                    child: const Text('Forgot Password?'),
-                  ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class EmailRegisterScreen extends StatefulWidget {
+  const EmailRegisterScreen({super.key});
+
+  @override
+  State<EmailRegisterScreen> createState() => _EmailRegisterScreenState();
+}
+
+class _EmailRegisterScreenState extends State<EmailRegisterScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _nameController = TextEditingController();
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _confirmPasswordController = TextEditingController();
+
+  bool _loading = false;
+  bool _obscurePassword = true;
+  bool _obscureConfirmPassword = true;
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _emailController.dispose();
+    _passwordController.dispose();
+    _confirmPasswordController.dispose();
+    super.dispose();
+  }
+
+  void _message(String value) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(value)));
+  }
+
+  Future<void> _register() async {
+    if (_loading || !(_formKey.currentState?.validate() ?? false)) {
+      return;
+    }
+
+    setState(() => _loading = true);
+
+    try {
+      await FirebaseAuthService.registerWithEmail(
+        displayName: _nameController.text,
+        email: _emailController.text,
+        password: _passwordController.text,
+      );
+
+      if (!mounted) return;
+
+      _message(
+        'Account created. A verification link has been sent to your email. Verify it before logging in.',
+      );
+
+      context.go('/login');
+    } on FirebaseAuthException catch (error) {
+      final message = switch (error.code) {
+        'email-already-in-use' =>
+          'This email is already registered. Please login instead.',
+        'invalid-email' => 'Please enter a valid email address.',
+        'weak-password' => 'Please choose a stronger password.',
+        'credential-already-in-use' =>
+          'This email is already linked to another account.',
+        _ => error.message ?? 'Account creation failed. Please try again.',
+      };
+      _message(message);
+    } catch (error) {
+      _message(error.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Create Account')),
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Form(
+                key: _formKey,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Icon(
+                      Icons.person_add_alt_1_outlined,
+                      size: 76,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Join W-Link Join',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Create your account to get started',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 28),
+                    TextFormField(
+                      controller: _nameController,
+                      textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.next,
+                      decoration: const InputDecoration(
+                        labelText: 'Full Name',
+                        prefixIcon: Icon(Icons.person_outline),
+                        border: OutlineInputBorder(),
+                      ),
+                      validator: (value) {
+                        if (value == null || value.trim().isEmpty) {
+                          return 'Enter your full name.';
+                        }
+                        if (value.trim().length < 2) {
+                          return 'Name must contain at least 2 characters.';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    TextFormField(
+                      controller: _emailController,
+                      keyboardType: TextInputType.emailAddress,
+                      textInputAction: TextInputAction.next,
+                      autocorrect: false,
+                      decoration: const InputDecoration(
+                        labelText: 'Email Address',
+                        prefixIcon: Icon(Icons.email_outlined),
+                        border: OutlineInputBorder(),
+                      ),
+                      validator: (value) {
+                        final email = value?.trim() ?? '';
+                        if (email.isEmpty ||
+                            !email.contains('@') ||
+                            !email.contains('.')) {
+                          return 'Enter a valid email address.';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    TextFormField(
+                      controller: _passwordController,
+                      obscureText: _obscurePassword,
+                      textInputAction: TextInputAction.next,
+                      decoration: InputDecoration(
+                        labelText: 'Password',
+                        prefixIcon: const Icon(Icons.lock_outline),
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          onPressed: () => setState(
+                            () => _obscurePassword = !_obscurePassword,
+                          ),
+                          icon: Icon(
+                            _obscurePassword
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                          ),
+                        ),
+                      ),
+                      validator: (value) {
+                        if (value == null || value.length < 6) {
+                          return 'Password must be at least 6 characters.';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    TextFormField(
+                      controller: _confirmPasswordController,
+                      obscureText: _obscureConfirmPassword,
+                      textInputAction: TextInputAction.done,
+                      onFieldSubmitted: (_) => _register(),
+                      decoration: InputDecoration(
+                        labelText: 'Confirm Password',
+                        prefixIcon: const Icon(Icons.lock_reset_outlined),
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          onPressed: () => setState(
+                            () => _obscureConfirmPassword =
+                                !_obscureConfirmPassword,
+                          ),
+                          icon: Icon(
+                            _obscureConfirmPassword
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                          ),
+                        ),
+                      ),
+                      validator: (value) {
+                        if (value == null || value.isEmpty) {
+                          return 'Confirm your password.';
+                        }
+                        if (value != _passwordController.text) {
+                          return 'Passwords do not match.';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 24),
+                    FilledButton(
+                      onPressed: _loading ? null : _register,
+                      child: _loading
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('Create Account'),
+                    ),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Flexible(child: Text('Already have an account?')),
+                        TextButton(
+                          onPressed: _loading
+                              ? null
+                              : () => context.go('/login'),
+                          child: const Text('Login'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
-              const SizedBox(height: 12),
-              FilledButton(
-                onPressed: _isLoading ? null : _submit,
-                child: _isLoading
-                    ? const SizedBox(
-                        height: 20,
-                        width: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Text(_isRegistering ? 'Create Account' : 'Login'),
               ),
-              const SizedBox(height: 12),
-              TextButton(
-                onPressed: _isLoading
-                    ? null
-                    : () => setState(() => _isRegistering = !_isRegistering),
-                child: Text(
-                  _isRegistering
-                      ? 'Already have an account? Login'
-                      : 'New user? Create an account',
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),
