@@ -11,8 +11,8 @@ class FirestoreGroupRepository {
     FirebaseFunctions? functions,
   }) : _firestore = firestore ?? FirebaseFirestore.instance,
        _auth = auth ?? FirebaseAuth.instance,
-       _functions = functions ??
-           FirebaseFunctions.instanceFor(region: 'asia-south2');
+       _functions =
+           functions ?? FirebaseFunctions.instanceFor(region: 'asia-south2');
 
   final FirebaseFirestore _firestore;
   final FirebaseAuth _auth;
@@ -35,9 +35,7 @@ class FirestoreGroupRepository {
 
     final callable = _functions.httpsCallable('submitGroup');
 
-    await callable.call({
-      'group': group.toJson(),
-    });
+    await callable.call({'group': group.toJson()});
   }
 
   // Update an owner's group through the secure server function.
@@ -46,9 +44,16 @@ class FirestoreGroupRepository {
 
     final callable = _functions.httpsCallable('updateGroup');
 
-    await callable.call({
-      'group': group.toJson(),
-    });
+    await callable.call({'group': group.toJson()});
+  }
+
+  // Immediately delete an owner's group through the secure server function.
+  Future<void> deleteMyGroup(String groupId) async {
+    _uid;
+
+    final callable = _functions.httpsCallable('deleteMyGroup');
+
+    await callable.call({'groupId': groupId});
   }
 
   // Public listing: approved groups remain visible.

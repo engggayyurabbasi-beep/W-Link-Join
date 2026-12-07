@@ -1,6 +1,8 @@
 import {createHash} from "node:crypto";
 import {initializeApp} from "firebase-admin/app";
+import {getAuth} from "firebase-admin/auth";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
+import {getStorage} from "firebase-admin/storage";
 import {setGlobalOptions} from "firebase-functions";
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
@@ -43,7 +45,7 @@ export const verifyGooglePlaySubscription = onCall(
     secrets: [googlePlayServiceAccount],
   },
   async (request) => {
-    const uid = requireAuth(request);
+    const uid = await requireActiveDeviceSession(request);
     const productId = request.data?.productId;
     const purchaseToken = request.data?.purchaseToken;
 
@@ -269,7 +271,7 @@ export const verifyGooglePlayLifetimePurchase = onCall(
     secrets: [googlePlayServiceAccount],
   },
   async (request) => {
-    const uid = requireAuth(request);
+    const uid = await requireActiveDeviceSession(request);
     const productId = request.data?.productId;
     const purchaseToken = request.data?.purchaseToken;
 
@@ -408,7 +410,7 @@ const db = getFirestore();
 export const getMembershipStatus = onCall(
   {region: "asia-south2"},
   async (request) => {
-    const uid = requireAuth(request);
+    const uid = await requireActiveDeviceSession(request);
     const snapshot = await db.collection("memberships").doc(uid).get();
     const membership = snapshot.data();
 
@@ -588,6 +590,79 @@ type GroupInput = {
  * @param {object} request Callable request containing authentication data.
  * @return {string} Authenticated user's UID.
  */
+/**
+ * Registers the current installation as the only active email device.
+ */
+export const registerDeviceSession = onCall(
+  {region: "asia-south2"},
+  async (request) => {
+    const uid = requireAuth(request);
+    const sessionId = request.data?.sessionId;
+
+    if (
+      typeof sessionId !== "string" ||
+      !/^[A-Za-z0-9_-]{40,128}$/.test(sessionId)
+    ) {
+      throw new HttpsError("invalid-argument", "Invalid device session.");
+    }
+
+    const user = await getAuth().getUser(uid);
+
+    if (!user.email || user.providerData.length === 0) {
+      throw new HttpsError(
+        "failed-precondition",
+        "An email account is required for device registration.",
+      );
+    }
+
+    if (!user.emailVerified) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Please verify your email before registering this device.",
+      );
+    }
+
+    const auth = getAuth();
+    const sessionRef = db.collection("deviceSessions").doc(uid);
+    const existingClaims = user.customClaims ?? {};
+
+    // Invalidate the previous device before updating its token claims.
+    await sessionRef.set({
+      sessionId,
+      email: user.email.toLowerCase(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    await auth.setCustomUserClaims(uid, {
+      ...existingClaims,
+      deviceSessionId: sessionId,
+    });
+
+    // Confirm that this registration was not replaced concurrently.
+    const [latestSession, latestUser] = await Promise.all([
+      sessionRef.get(),
+      auth.getUser(uid),
+    ]);
+
+    if (
+      latestSession.data()?.sessionId !== sessionId ||
+      latestUser.customClaims?.deviceSessionId !== sessionId
+    ) {
+      throw new HttpsError(
+        "aborted",
+        "Another device registration replaced this session. Please try again.",
+      );
+    }
+
+    return {success: true};
+  },
+);
+
+/**
+ * Requires an authenticated Firebase user.
+ * @param {object} request - The authenticated callable request.
+ * @return {string} The authenticated user's UID.
+ */
 function requireAuth(request: {
   auth?: {uid: string} | undefined;
 }): string {
@@ -595,6 +670,62 @@ function requireAuth(request: {
 
   if (!uid) {
     throw new HttpsError("unauthenticated", "Authentication required.");
+  }
+
+  return uid;
+}
+
+/**
+ * Verifies that an email user's device session is still active.
+ * Anonymous guest accounts retain existing authentication behavior.
+ * @param {object} request - Authenticated callable request with session claims.
+ * @return {Promise<string>} The authenticated user's UID.
+ */
+async function requireActiveDeviceSession(request: {
+  auth?: {
+    uid: string;
+    token?: Record<string, unknown>;
+  } | undefined;
+}): Promise<string> {
+  const uid = requireAuth(request);
+
+  const token = request.auth?.token ?? {};
+  const isAnonymous = token.firebase &&
+    typeof token.firebase === "object" &&
+    (token.firebase as Record<string, unknown>).sign_in_provider ===
+      "anonymous";
+
+  if (isAnonymous) {
+    return uid;
+  }
+
+  if (token.email_verified !== true) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Please verify your email before using this feature.",
+    );
+  }
+
+  const sessionId = token.deviceSessionId;
+
+  if (typeof sessionId !== "string" || sessionId.length < 40) {
+    throw new HttpsError(
+      "failed-precondition",
+      "This device is not registered. Please sign in again.",
+    );
+  }
+
+  const sessionSnapshot = await db.collection("deviceSessions")
+    .doc(uid).get();
+
+  if (
+    !sessionSnapshot.exists ||
+    sessionSnapshot.data()?.sessionId !== sessionId
+  ) {
+    throw new HttpsError(
+      "permission-denied",
+      "This account is active on another device. Please sign in again.",
+    );
   }
 
   return uid;
@@ -885,7 +1016,7 @@ function groupDocumentData(
 export const createSupportTicket = onCall(
   {region: "asia-south2"},
   async (request) => {
-    const uid = requireAuth(request);
+    const uid = await requireActiveDeviceSession(request);
     const category = request.data?.category;
     const issue = request.data?.issue;
     const message = request.data?.message;
@@ -940,7 +1071,7 @@ export const createSupportTicket = onCall(
 export const submitGroup = onCall(
   {region: "asia-south2"},
   async (request) => {
-    const uid = requireAuth(request);
+    const uid = await requireActiveDeviceSession(request);
     const group = validateGroup(getGroupInput(request.data?.group), uid);
     const groupRef = db.collection("groups").doc(group.id);
     const quotaRef = db.collection("userQuotas").doc(uid);
@@ -1036,12 +1167,20 @@ export const submitGroup = onCall(
 export const updateGroup = onCall(
   {region: "asia-south2"},
   async (request) => {
-    const uid = requireAuth(request);
+    const uid = await requireActiveDeviceSession(request);
     const group = validateGroup(getGroupInput(request.data?.group), uid);
     const groupRef = db.collection("groups").doc(group.id);
+    const quotaRef = db.collection("userQuotas").doc(uid);
+    const membershipRef = db.collection("memberships").doc(uid);
+    const monthKey = indiaMonthKey();
 
     await db.runTransaction(async (transaction) => {
-      const groupSnapshot = await transaction.get(groupRef);
+      const [groupSnapshot, quotaSnapshot, membershipSnapshot] =
+        await Promise.all([
+          transaction.get(groupRef),
+          transaction.get(quotaRef),
+          transaction.get(membershipRef),
+        ]);
 
       if (!groupSnapshot.exists) {
         throw new HttpsError("not-found", "Group not found.");
@@ -1085,6 +1224,49 @@ export const updateGroup = onCall(
 
       if (!changed) {
         return;
+      }
+
+      const membership = membershipSnapshot.data();
+      const expiry = membership?.expiresAt;
+      const expiryMillis = expiry instanceof Date ?
+        expiry.getTime() :
+        typeof expiry?.toDate === "function" ?
+          expiry.toDate().getTime() : 0;
+
+      const membershipActive =
+        membership?.status === "active" &&
+        (
+          membership?.lifetime === true ||
+          (
+            Number.isFinite(expiryMillis) &&
+            expiryMillis > Date.now()
+          )
+        );
+
+      const planId = membershipActive ?
+        membership?.planId : "free";
+
+      let monthlyLimit = 4;
+
+      if (planId === "ad_free") {
+        monthlyLimit = 16;
+      } else if (planId === "unlimited_premium") {
+        monthlyLimit = Number.POSITIVE_INFINITY;
+      }
+
+      const quotaData = quotaSnapshot.data();
+      const used = quotaData?.monthKey === monthKey ?
+        Number(quotaData?.submissionCount ?? 0) : 0;
+
+      if (used >= monthlyLimit) {
+        throw new HttpsError(
+          "resource-exhausted",
+          planId === "ad_free" ?
+            "Ad-Free Plan limit reached. " +
+            "Submissions and edits share 16 monthly actions." :
+            "Free Plan limit reached. " +
+            "Submissions and edits share 4 monthly actions.",
+        );
       }
 
       const linkChanged = group.currentLink !== oldLink;
@@ -1150,6 +1332,12 @@ export const updateGroup = onCall(
       }
 
       transaction.update(groupRef, updateData);
+
+      transaction.set(quotaRef, {
+        monthKey,
+        submissionCount: used + 1,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
     });
 
     return {success: true, groupId: group.id};
@@ -1352,12 +1540,96 @@ export const replySupportTicket = onCall(
 );
 
 /**
+ * Immediately deletes a group owned by the authenticated user.
+ */
+export const deleteMyGroup = onCall(
+  {region: "asia-south2"},
+  async (request) => {
+    const uid = await requireActiveDeviceSession(request);
+    const groupId = request.data?.groupId;
+
+    if (
+      typeof groupId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,80}$/.test(groupId)
+    ) {
+      throw new HttpsError("invalid-argument", "Invalid group ID.");
+    }
+
+    const groupRef = db.collection("groups").doc(groupId);
+
+    await db.runTransaction(async (transaction) => {
+      const groupSnapshot = await transaction.get(groupRef);
+
+      if (!groupSnapshot.exists) {
+        throw new HttpsError("not-found", "Group not found.");
+      }
+
+      const group = groupSnapshot.data()!;
+
+      if (group.ownerUid !== uid) {
+        throw new HttpsError(
+          "permission-denied",
+          "Only the group owner can delete this group.",
+        );
+      }
+
+      const currentLink = normalizeWhatsAppLink(
+        String(group.currentLink ?? ""),
+      );
+      const previousLink = group.previousLink ?
+        normalizeWhatsAppLink(String(group.previousLink)) : "";
+
+      const currentLinkRef = db.collection("groupLinks")
+        .doc(linkDocumentId(currentLink));
+      const previousLinkRef = previousLink &&
+          previousLink !== currentLink ?
+        db.collection("groupLinks").doc(linkDocumentId(previousLink)) :
+        null;
+
+      const currentLinkSnapshot = await transaction.get(currentLinkRef);
+      const previousLinkSnapshot = previousLinkRef ?
+        await transaction.get(previousLinkRef) : null;
+
+      transaction.delete(groupRef);
+
+      if (
+        currentLinkSnapshot.exists &&
+        currentLinkSnapshot.data()?.groupId === groupId
+      ) {
+        transaction.delete(currentLinkRef);
+      }
+
+      if (
+        previousLinkRef &&
+        previousLinkSnapshot?.exists &&
+        previousLinkSnapshot.data()?.groupId === groupId
+      ) {
+        transaction.delete(previousLinkRef);
+      }
+    });
+
+    let storageImageDeleted = true;
+
+    try {
+      await getStorage().bucket().file(
+        `group_images/${uid}/${groupId}/image`,
+      ).delete({ignoreNotFound: true});
+    } catch (error) {
+      storageImageDeleted = false;
+      console.error("Group image cleanup failed:", groupId, error);
+    }
+
+    return {success: true, groupId, storageImageDeleted};
+  },
+);
+
+/**
  * Allows a group owner to request deletion.
  */
 export const requestGroupDeletion = onCall(
   {region: "asia-south2"},
   async (request) => {
-    const uid = requireAuth(request);
+    const uid = await requireActiveDeviceSession(request);
     const groupId = request.data?.groupId;
 
     if (

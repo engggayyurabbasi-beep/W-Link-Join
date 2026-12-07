@@ -1,3 +1,5 @@
+import 'package:firebase_auth/firebase_auth.dart';
+
 import 'dart:io';
 import 'dart:async';
 
@@ -128,7 +130,9 @@ Future<void> main() async {
       debugPrintStack(stackTrace: stackTrace);
     }
   } else {
-    debugPrint('WLINK_STARTUP: Guest sign-in skipped because Firebase is unavailable');
+    debugPrint(
+      'WLINK_STARTUP: Guest sign-in skipped because Firebase is unavailable',
+    );
   }
 
   try {
@@ -145,7 +149,9 @@ Future<void> main() async {
         ? ThemeMode.dark
         : ThemeMode.light;
   } catch (error, stackTrace) {
-    debugPrint('WLINK_STARTUP: SharedPreferences initialization failed: $error');
+    debugPrint(
+      'WLINK_STARTUP: SharedPreferences initialization failed: $error',
+    );
     debugPrintStack(stackTrace: stackTrace);
     _initialThemeMode = ThemeMode.light;
   }
@@ -176,6 +182,10 @@ final membershipStatusProvider = FutureProvider<MembershipStatus>(
   (ref) => MembershipService.getStatus(),
 );
 
+final authStateProvider = StreamProvider(
+  (ref) => FirebaseAuthService.authStateChanges,
+);
+
 final savedGroupIdsProvider = FutureProvider<List<String>>(
   (ref) => ref.watch(groupRepositoryProvider).getSavedIds(),
 );
@@ -183,7 +193,6 @@ final savedGroupIdsProvider = FutureProvider<List<String>>(
 final mySubmissionsProvider = StreamProvider<List<GroupModel>>(
   (ref) => ref.watch(firestoreGroupRepositoryProvider).watchMyGroups(),
 );
-
 
 final appRouterProvider = Provider<GoRouter>((ref) {
   return GoRouter(
@@ -205,7 +214,11 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/submit',
-            builder: (context, state) => const SubmitGroupScreen(),
+            builder: (context, state) => SubmitGroupScreen(
+              editGroup: state.extra is GroupModel
+                  ? state.extra as GroupModel
+                  : null,
+            ),
           ),
           GoRoute(
             path: '/saved',
@@ -214,6 +227,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/my-submissions',
             builder: (context, state) => const MySubmissionsScreen(),
+          ),
+          GoRoute(
+            path: '/login',
+            builder: (context, state) => const EmailAuthScreen(),
           ),
           GoRoute(
             path: '/profile',
@@ -1354,7 +1371,9 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
 // -----------------------------------------------------------------------------
 
 class SubmitGroupScreen extends ConsumerStatefulWidget {
-  const SubmitGroupScreen({super.key});
+  const SubmitGroupScreen({super.key, this.editGroup});
+
+  final GroupModel? editGroup;
 
   @override
   ConsumerState<SubmitGroupScreen> createState() => _SubmitGroupScreenState();
@@ -1435,10 +1454,91 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
   @override
   void initState() {
     super.initState();
+
+    final group = widget.editGroup;
+    if (group != null) {
+      _loadExistingGroup(group);
+      return;
+    }
+
     selectedCountry = AllCountries.getByAlpha2Code('IN');
     if (selectedCountry != null) {
       countryController.text = selectedCountry!.name;
       _loadStates(selectedCountry!);
+    }
+  }
+
+  Future<void> _loadExistingGroup(GroupModel group) async {
+    nameController.text = group.name;
+    currentLinkController.text = group.currentLink;
+    categoryController.text = group.category;
+    selectedCategory = group.category;
+    countryController.text = group.country;
+    stateController.text = group.state;
+    cityController.text = group.city;
+    languageController.text = group.language;
+    selectedLanguages = group.language
+        .split(',')
+        .map((value) => value.trim())
+        .where((value) => value.isNotEmpty)
+        .toList();
+    descriptionController.text = group.description;
+    rulesController.text = group.rules;
+    ownerContactController.text = group.ownerContact;
+    showOwnerContact = group.showOwnerContact;
+
+    final matchingCountries = AllCountries.all.where(
+      (country) => country.name.toLowerCase() == group.country.toLowerCase(),
+    );
+
+    if (matchingCountries.isEmpty) return;
+
+    final country = matchingCountries.first;
+    selectedCountry = country;
+
+    setState(() => isLoadingStates = true);
+    try {
+      final states = await GeoRepository.instance.statesOf(country.alpha2Code);
+      if (!mounted) return;
+
+      final matchingStates = states.where(
+        (state) => state.name.toLowerCase() == group.state.toLowerCase(),
+      );
+
+      CountryState? state;
+      if (matchingStates.isNotEmpty) state = matchingStates.first;
+
+      List<City> cities = [];
+      if (state != null) {
+        cities = await GeoRepository.instance.citiesOf(state.id);
+        if (!mounted) return;
+      }
+
+      final matchingCities = cities.where(
+        (city) => city.name.toLowerCase() == group.city.toLowerCase(),
+      );
+
+      setState(() {
+        availableStates = states;
+        selectedState = state;
+        if (state != null) {
+          stateController.text = state.name;
+        }
+        availableCities = cities;
+        if (matchingCities.isNotEmpty) {
+          selectedCity = matchingCities.first;
+          cityController.text = matchingCities.first.name;
+        }
+        isLoadingStates = false;
+        isLoadingCities = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        isLoadingStates = false;
+        isLoadingCities = false;
+      });
+      debugPrint('Could not preload group location: $error');
     }
   }
 
@@ -1758,9 +1858,17 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
 
     try {
       final now = DateTime.now();
-      final groupId = now.microsecondsSinceEpoch.toString();
+      final existingGroup = widget.editGroup;
+      final currentUid = FirebaseAuthService.currentUid;
 
-      var imageUrl = '';
+      if (currentUid == null || currentUid.isEmpty) {
+        throw StateError('Please sign in before saving a group.');
+      }
+
+      final groupId =
+          existingGroup?.id ?? now.microsecondsSinceEpoch.toString();
+
+      var imageUrl = existingGroup?.imageUrl ?? '';
 
       if (selectedImagePath != null) {
         imageUrl = await FirebaseStorageService().uploadGroupImage(
@@ -1773,7 +1881,7 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
         id: groupId,
         name: nameController.text.trim(),
         currentLink: currentLinkController.text.trim(),
-        previousLink: '',
+        previousLink: existingGroup?.previousLink ?? '',
         imageUrl: imageUrl,
         category: categoryController.text.trim(),
         subcategory: '',
@@ -1785,13 +1893,21 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
         rules: '',
         ownerContact: ownerContactController.text.trim(),
         showOwnerContact: showOwnerContact,
-        approvalStatus: 'approved',
-        createdAt: now,
+        ownerUid: existingGroup?.ownerUid ?? currentUid,
+        approvalStatus: existingGroup?.approvalStatus ?? 'approved',
+        verificationStatus: existingGroup?.verificationStatus ?? 'pending',
+        viewCount: existingGroup?.viewCount ?? 0,
+        joinClickCount: existingGroup?.joinClickCount ?? 0,
+        createdAt: existingGroup?.createdAt ?? now,
+        updatedAt: now,
       );
 
-      await ref
-          .read(firestoreGroupRepositoryProvider)
-          .submitGroup(group);
+      final repository = ref.read(firestoreGroupRepositoryProvider);
+      if (existingGroup == null) {
+        await repository.submitGroup(group);
+      } else {
+        await repository.updateMyGroup(group);
+      }
 
       ref.invalidate(mySubmissionsProvider);
       ref.invalidate(groupsProvider);
@@ -1801,7 +1917,9 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Group published successfully. It is now live on Explore.'),
+          content: Text(
+            'Group published successfully. It is now live on Explore.',
+          ),
         ),
       );
       context.go('/profile');
@@ -1811,7 +1929,8 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            error is FirebaseFunctionsException && error.code == 'already-exists'
+            error is FirebaseFunctionsException &&
+                    error.code == 'already-exists'
                 ? 'This WhatsApp group link has already been submitted.'
                 : 'Could not submit your group. Please try again.',
           ),
@@ -1828,7 +1947,11 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(isHindi ? 'Group Submit करें' : 'Submit a Group'),
+        title: Text(
+          widget.editGroup == null
+              ? (isHindi ? 'Group Submit करें' : 'Submit a Group')
+              : 'Edit Group',
+        ),
       ),
       body: Form(
         key: formKey,
@@ -1841,7 +1964,9 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
                   : 'Group information',
               subtitle: isHindi
                   ? 'सभी जानकारी सही भरें। Submit करने के बाद आपका Group Firebase पर Review के लिए भेजा जाएगा।'
-                  : 'Provide accurate details. After submission, your group will be saved to Firebase for review.',
+                  : widget.editGroup == null
+                  ? 'Provide accurate details. Your group will be published on W-Link Join after submission.'
+                  : 'Update your group information. Your changes will be saved to Firebase.',
             ),
             const SizedBox(height: 12),
             _FieldLabel('Group Image (Optional)'),
@@ -1858,6 +1983,28 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
                           File(selectedImagePath!),
                           height: 160,
                           fit: BoxFit.cover,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ] else if (widget.editGroup?.imageUrl.isNotEmpty ==
+                        true) ...[
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: Image.network(
+                          widget.editGroup!.imageUrl,
+                          height: 160,
+                          width: double.infinity,
+                          fit: BoxFit.cover,
+                          errorBuilder: (context, error, stack) => Container(
+                            height: 110,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .primaryContainer,
+                            child: const Icon(
+                              Icons.broken_image_outlined,
+                              size: 42,
+                            ),
+                          ),
                         ),
                       ),
                       const SizedBox(height: 10),
@@ -2149,13 +2296,17 @@ class _SubmitGroupScreenState extends ConsumerState<SubmitGroupScreen> {
                       width: 20,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : Text(isHindi ? 'Group सेव करें' : 'Save Group'),
+                  : Text(
+                      widget.editGroup == null
+                          ? (isHindi ? 'Group सेव करें' : 'Save Group')
+                          : 'Update Group',
+                    ),
             ),
             const SizedBox(height: 12),
             Text(
-              isHindi
-                  ? 'यह Group केवल इसी फोन में सेव होगा; अभी ऑनलाइन प्रकाशित नहीं होगा।'
-                  : 'This group will be saved on this device only; it will not be published online yet.',
+              widget.editGroup == null
+                  ? 'Your group will be published on W-Link Join after successful submission.'
+                  : 'Your group changes will be saved to Firebase.',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodySmall,
             ),
@@ -2707,12 +2858,11 @@ class MySubmissionsScreen extends ConsumerWidget {
                         width: 52,
                         height: 52,
                         fit: BoxFit.cover,
-                        errorBuilder: (context, error, stack) =>
-                            const SizedBox(
-                              width: 52,
-                              height: 52,
-                              child: Icon(Icons.groups_outlined),
-                            ),
+                        errorBuilder: (context, error, stack) => const SizedBox(
+                          width: 52,
+                          height: 52,
+                          child: Icon(Icons.groups_outlined),
+                        ),
                       ),
                     ),
                     title: Text(
@@ -2726,20 +2876,22 @@ class MySubmissionsScreen extends ConsumerWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('${group.category} • ${group.city}, ${group.country}'),
+                          Text(
+                            '${group.category} • ${group.city}, ${group.country}',
+                          ),
                           const SizedBox(height: 5),
                           Text(
                             group.approvalStatus == 'approved'
                                 ? 'Live • Public on Explore'
                                 : group.approvalStatus == 'rejected'
-                                    ? 'Rejected'
-                                    : 'Pending',
+                                ? 'Rejected'
+                                : 'Pending',
                             style: TextStyle(
                               color: group.approvalStatus == 'approved'
                                   ? Colors.green
                                   : group.approvalStatus == 'rejected'
-                                      ? Colors.red
-                                      : Colors.orange,
+                                  ? Colors.red
+                                  : Colors.orange,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -2750,7 +2902,104 @@ class MySubmissionsScreen extends ConsumerWidget {
                       ),
                     ),
                     isThreeLine: true,
-                    trailing: const Icon(Icons.chevron_right),
+                    trailing: PopupMenuButton<String>(
+                      tooltip: 'Group actions',
+                      onSelected: (value) async {
+                        if (value == 'view') {
+                          context.push('/group/${group.id}');
+                          return;
+                        }
+
+                        if (value == 'edit') {
+                          context.push('/submit', extra: group);
+                          return;
+                        }
+
+                        if (value == 'delete') {
+                          final confirmed = await showDialog<bool>(
+                            context: context,
+                            builder: (dialogContext) => AlertDialog(
+                              title: const Text('Delete Group?'),
+                              content: Text(
+                                'Are you sure you want to permanently delete "${group.name}"? This action cannot be undone.',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () =>
+                                      Navigator.pop(dialogContext, false),
+                                  child: const Text('Cancel'),
+                                ),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.red,
+                                  ),
+                                  onPressed: () =>
+                                      Navigator.pop(dialogContext, true),
+                                  child: const Text('Delete'),
+                                ),
+                              ],
+                            ),
+                          );
+
+                          if (confirmed != true || !context.mounted) return;
+
+                          try {
+                            await ref
+                                .read(firestoreGroupRepositoryProvider)
+                                .deleteMyGroup(group.id);
+
+                            ref.invalidate(mySubmissionsProvider);
+
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Group deleted successfully.'),
+                                ),
+                              );
+                            }
+                          } catch (error) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'Could not delete group: $error',
+                                  ),
+                                ),
+                              );
+                            }
+                          }
+                        }
+                      },
+                      itemBuilder: (context) => const [
+                        PopupMenuItem(
+                          value: 'view',
+                          child: ListTile(
+                            leading: Icon(Icons.visibility_outlined),
+                            title: Text('View'),
+                            dense: true,
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'edit',
+                          child: ListTile(
+                            leading: Icon(Icons.edit_outlined),
+                            title: Text('Edit'),
+                            dense: true,
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'delete',
+                          child: ListTile(
+                            leading: Icon(
+                              Icons.delete_outline,
+                              color: Colors.red,
+                            ),
+                            title: Text('Delete'),
+                            dense: true,
+                          ),
+                        ),
+                      ],
+                    ),
                     onTap: () => context.push('/group/${group.id}'),
                   ),
                 );
@@ -2763,12 +3012,234 @@ class MySubmissionsScreen extends ConsumerWidget {
   }
 }
 
+class EmailAuthScreen extends StatefulWidget {
+  const EmailAuthScreen({super.key});
+
+  @override
+  State<EmailAuthScreen> createState() => _EmailAuthScreenState();
+}
+
+class _EmailAuthScreenState extends State<EmailAuthScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+
+  bool _isRegistering = false;
+  bool _isLoading = false;
+  bool _obscurePassword = true;
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _submit() async {
+    if (_isLoading || !(_formKey.currentState?.validate() ?? false)) {
+      return;
+    }
+
+    setState(() => _isLoading = true);
+
+    try {
+      if (_isRegistering) {
+        await FirebaseAuthService.registerWithEmail(
+          email: _emailController.text,
+          password: _passwordController.text,
+        );
+
+        if (!mounted) return;
+        _showMessage(
+          'Account created. Please verify your email using the link sent to your inbox.',
+        );
+      } else {
+        await FirebaseAuthService.signInWithEmail(
+          email: _emailController.text,
+          password: _passwordController.text,
+        );
+
+        final verified = await FirebaseAuthService.reloadCurrentUser();
+
+        if (!verified) {
+          if (!mounted) return;
+          _showMessage(
+            'Please verify your email first. Check your inbox and try again.',
+          );
+          return;
+        }
+
+        await FirebaseAuthService.registerCurrentDeviceSession();
+
+        if (!mounted) return;
+        _showMessage('Login successful. This device is now registered.');
+        context.pop();
+      }
+    } on FirebaseAuthException catch (error) {
+      _showMessage(error.message ?? 'Authentication failed. Please try again.');
+    } catch (error) {
+      _showMessage(error.toString());
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _forgotPassword() async {
+    final email = _emailController.text.trim();
+
+    if (email.isEmpty || !email.contains('@')) {
+      _showMessage('Enter your email address first.');
+      return;
+    }
+
+    try {
+      await FirebaseAuthService.sendPasswordReset(email);
+      _showMessage('Password reset link sent. Check your email.');
+    } on FirebaseAuthException catch (error) {
+      _showMessage(error.message ?? 'Could not send password reset email.');
+    } catch (error) {
+      _showMessage(error.toString());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isGuest = FirebaseAuthService.isGuest;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_isRegistering ? 'Create Account' : 'Email Login'),
+      ),
+      body: SafeArea(
+        child: Form(
+          key: _formKey,
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              Icon(
+                Icons.account_circle_outlined,
+                size: 72,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+              const SizedBox(height: 16),
+              Text(
+                _isRegistering
+                    ? 'Create your W-Link Join account'
+                    : 'Welcome back',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _isRegistering && isGuest
+                    ? 'Your current Guest Account will be linked to this email. Your existing User ID and Groups will remain unchanged.'
+                    : 'Sign in using your registered email address.',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 24),
+              TextFormField(
+                controller: _emailController,
+                keyboardType: TextInputType.emailAddress,
+                textInputAction: TextInputAction.next,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Email Address',
+                  prefixIcon: Icon(Icons.email_outlined),
+                  border: OutlineInputBorder(),
+                ),
+                validator: (value) {
+                  final email = value?.trim() ?? '';
+                  if (email.isEmpty ||
+                      !email.contains('@') ||
+                      !email.contains('.')) {
+                    return 'Enter a valid email address.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _passwordController,
+                obscureText: _obscurePassword,
+                textInputAction: TextInputAction.done,
+                onFieldSubmitted: (_) => _submit(),
+                decoration: InputDecoration(
+                  labelText: 'Password',
+                  prefixIcon: const Icon(Icons.lock_outline),
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    onPressed: () =>
+                        setState(() => _obscurePassword = !_obscurePassword),
+                    icon: Icon(
+                      _obscurePassword
+                          ? Icons.visibility
+                          : Icons.visibility_off,
+                    ),
+                  ),
+                ),
+                validator: (value) {
+                  final password = value ?? '';
+                  if (password.isEmpty) return 'Enter your password.';
+                  if (_isRegistering && password.length < 6) {
+                    return 'Password must be at least 6 characters.';
+                  }
+                  return null;
+                },
+              ),
+              if (!_isRegistering)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: _isLoading ? null : _forgotPassword,
+                    child: const Text('Forgot Password?'),
+                  ),
+                ),
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: _isLoading ? null : _submit,
+                child: _isLoading
+                    ? const SizedBox(
+                        height: 20,
+                        width: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Text(_isRegistering ? 'Create Account' : 'Login'),
+              ),
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed: _isLoading
+                    ? null
+                    : () => setState(() => _isRegistering = !_isRegistering),
+                child: Text(
+                  _isRegistering
+                      ? 'Already have an account? Login'
+                      : 'New user? Create an account',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class ProfileScreen extends ConsumerWidget {
   const ProfileScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isHindi = _isHindi;
+    final authAsync = ref.watch(authStateProvider);
+    final user = authAsync.valueOrNull ?? FirebaseAuthService.currentUser;
+    final isGuest = user == null || user.isAnonymous;
+
     return PageScaffold(
       title: isHindi ? 'प्रोफाइल' : 'Profile',
       body: ListView(
@@ -2791,7 +3262,8 @@ class ProfileScreen extends ConsumerWidget {
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    isHindi ? 'Guest User' : 'Guest User',
+                    isGuest ? 'Guest User' : (user.email ?? 'Registered User'),
+                    textAlign: TextAlign.center,
                     style: const TextStyle(
                       fontWeight: FontWeight.w800,
                       fontSize: 18,
@@ -2799,30 +3271,89 @@ class ProfileScreen extends ConsumerWidget {
                   ),
                   const SizedBox(height: 5),
                   Text(
-                    isHindi
-                        ? 'Login करने पर आपकी प्रोफाइल यहाँ दिखाई देगी।'
-                        : 'Your profile will appear here after login.',
+                    isGuest
+                        ? 'Your account is currently in Guest Mode.'
+                        : (user.emailVerified
+                              ? 'Email verified'
+                              : 'Email verification pending'),
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const SizedBox(height: 16),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 10,
+                  if (isGuest)
+                    FilledButton.icon(
+                      onPressed: () => context.push('/login'),
+                      icon: const Icon(Icons.login),
+                      label: const Text('Login / Create Account'),
+                    )
+                  else if (!user.emailVerified)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        try {
+                          await FirebaseAuthService.resendEmailVerification();
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Verification email sent.'),
+                              ),
+                            );
+                          }
+                        } catch (error) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text('Could not send email: $error'),
+                              ),
+                            );
+                          }
+                        }
+                      },
+                      icon: const Icon(Icons.mark_email_unread_outlined),
+                      label: const Text('Resend Verification Email'),
                     ),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context).colorScheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(12),
+                  if (!isGuest && !user.emailVerified)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        try {
+                          final verified =
+                              await FirebaseAuthService.reloadCurrentUser();
+
+                          if (verified) {
+                            await FirebaseAuthService.registerCurrentDeviceSession();
+                            ref.invalidate(authStateProvider);
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Email verified. This device is registered.',
+                                  ),
+                                ),
+                              );
+                            }
+                          } else if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  'Email is not verified yet. Please check your inbox.',
+                                ),
+                              ),
+                            );
+                          }
+                        } catch (error) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  'Could not refresh status: $error',
+                                ),
+                              ),
+                            );
+                          }
+                        }
+                      },
+                      icon: const Icon(Icons.verified_outlined),
+                      label: const Text('I Have Verified - Refresh Status'),
                     ),
-                    child: Text(
-                      isHindi
-                          ? 'आप अभी Guest Mode में ऐप इस्तेमाल कर रहे हैं। Login सुविधा अगले अपडेट में आएगी।'
-                          : 'You are using the app in Guest Mode. Login will be available in a future update.',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
                 ],
               ),
             ),
@@ -2857,9 +3388,7 @@ class ProfileScreen extends ConsumerWidget {
           FeatureTile(
             icon: Icons.settings_outlined,
             title: isHindi ? 'Settings' : 'Settings',
-            subtitle: isHindi
-                ? 'Language और Theme बदलें'
-                : 'Change app theme',
+            subtitle: isHindi ? 'Language और Theme बदलें' : 'Change app theme',
             onTap: () => context.push('/settings'),
           ),
         ],
@@ -3348,7 +3877,6 @@ class GroupDetailsScreen extends ConsumerWidget {
       ),
       data: (groups) {
         final matches = groups.where((group) => group.id == groupId).toList();
-
 
         if (matches.isEmpty) {
           return PageScaffold(

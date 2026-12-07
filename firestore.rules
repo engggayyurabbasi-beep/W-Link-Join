@@ -7,6 +7,28 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isAnonymousUser() {
+      return signedIn()
+        && request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    function hasActiveDeviceSession() {
+      return signedIn()
+        && (
+          isAnonymousUser()
+          || (
+            request.auth.token.email_verified == true
+            && request.auth.token.deviceSessionId is string
+            && exists(
+              /databases/$(database)/documents/deviceSessions/$(request.auth.uid)
+            )
+            && get(
+              /databases/$(database)/documents/deviceSessions/$(request.auth.uid)
+            ).data.sessionId == request.auth.token.deviceSessionId
+          )
+        );
+    }
+
     function validWhatsAppLink(link) {
       return link is string
         && link.matches('^https://chat\\.whatsapp\\.com/[A-Za-z0-9_-]+/?$');
@@ -36,7 +58,7 @@ service cloud.firestore {
     }
 
     function isGroupOwner() {
-      return signedIn()
+      return hasActiveDeviceSession()
         && resource.data.ownerUid == request.auth.uid;
     }
 
@@ -180,13 +202,13 @@ service cloud.firestore {
     }
 
     match /supportTickets/{ticketId} {
-      allow read: if signedIn()
+      allow read: if hasActiveDeviceSession()
         && resource.data.uid == request.auth.uid;
       allow create, update, delete: if false;
     }
 
     match /groupDeletionRequests/{groupId} {
-      allow read: if signedIn()
+      allow read: if hasActiveDeviceSession()
         && resource.data.ownerUid == request.auth.uid;
       allow create, update, delete: if false;
     }
